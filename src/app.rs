@@ -181,6 +181,8 @@ pub struct Launcher {
     query: String,
     /// 搜索词刚改过，下一帧把滚动区拉回顶部。
     scroll_top: bool,
+    /// 本帧的翻页滚动请求（正数向下、负数向上，单位是视口的 0.8 倍）。
+    page_scroll: f32,
     /// `frames` 每一节对应的 store 页面下标（搜索时会跳过没有命中的页面）。
     frame_sections: Vec<usize>,
     /// 每一节实际显示的格子（正常布局含空白格；搜索时只有命中的格子），顺序即网格顺序。
@@ -238,6 +240,7 @@ impl Launcher {
             win: (900.0, 640.0),
             query: String::new(),
             scroll_top: false,
+            page_scroll: 0.0,
             frame_sections: Vec::new(),
             view_cells: Vec::new(),
             persist: false,
@@ -328,6 +331,32 @@ impl Launcher {
         if self.effective_scroll() {
             self.pending_scroll = Some(index);
         }
+    }
+
+    /// 切到相邻页面；卷轴/搜索里通过 pending_scroll 跳到那一节。
+    fn tab_page(&mut self, delta: isize) {
+        if self.searching() {
+            if self.frame_sections.is_empty() {
+                return;
+            }
+            let current = self
+                .frame_sections
+                .iter()
+                .position(|&section| section == self.section)
+                .unwrap_or(0) as isize;
+            let count = self.frame_sections.len() as isize;
+            let next = (current + delta).rem_euclid(count) as usize;
+            let section = self.frame_sections[next];
+            self.goto(section);
+            return;
+        }
+        let count = self.store.categories.len();
+        if count < 2 {
+            return;
+        }
+        let current = self.section.min(count - 1) as isize;
+        let next = (current + delta).rem_euclid(count as isize) as usize;
+        self.goto(next);
     }
 
     fn search_terms(&self) -> Vec<String> {
@@ -1419,6 +1448,15 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Acti
         grid_cells(ui, c, app, &cells, &grid, 0.0, actions);
     });
     app.paged_offset = ui.scroll_offset(&resp);
+    if app.page_scroll != 0.0 {
+        if let Some(metrics) = ui.scroll_metrics(&resp) {
+            let delta = app.page_scroll.signum() * metrics.viewport * 0.8;
+            let target = (metrics.offset + delta).clamp(0.0, metrics.max_offset());
+            ui.set_scroll_offset(&resp, target);
+            app.paged_offset = target;
+        }
+        app.page_scroll = 0.0;
+    }
     app.frames.clear();
     app.frame_sections.clear();
     app.view_cells = vec![cells];
@@ -1490,6 +1528,15 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
         app.scroll_top = false;
         app.offset = 0.0;
         ui.set_scroll_offset(&scroll_resp, 0.0);
+    }
+    if app.page_scroll != 0.0 {
+        if let Some(metrics) = ui.scroll_metrics(&scroll_resp) {
+            let delta = app.page_scroll.signum() * metrics.viewport * 0.8;
+            let target = (metrics.offset + delta).clamp(0.0, metrics.max_offset());
+            ui.set_scroll_offset(&scroll_resp, target);
+            app.offset = target;
+        }
+        app.page_scroll = 0.0;
     }
     // 跳转的这一帧不改「当前节」：等下一帧布局把偏移应用了，滚动位置自然给出它。
     let jumping = resetting || app.pending_scroll.is_some();
@@ -1860,6 +1907,17 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
         if ui.shortcut_pressed(key) {
             app.goto((n - 1) as usize);
         }
+    }
+    // Tab / Shift+Tab 切换页面（搜索时在命中的节之间切换），并吃掉键，避免 CPUI 挪焦点。
+    if ui.take_key(Key::Tab) {
+        let shift = ui.input().shift;
+        app.tab_page(if shift { -1 } else { 1 });
+    }
+    if ui.key_pressed(Key::PageDown) {
+        app.page_scroll += 1.0;
+    }
+    if ui.key_pressed(Key::PageUp) {
+        app.page_scroll -= 1.0;
     }
     // 搜索框有焦点时，上下与回车拿去走结果，不让输入框吃掉。
     let search_focus = search.is_some_and(Response::focused);
@@ -2335,6 +2393,25 @@ mod tests {
             "空页面直接删掉，不留确认框"
         );
         assert!(h.app.confirm.is_none());
+    }
+
+    #[test]
+    fn tab_cycles_pages_and_page_keys_scroll() {
+        let mut h = harness();
+        h.frame();
+        h.key(Key::Tab);
+        assert_eq!(h.app.section, 1, "Tab 切到下一节");
+        h.hold_shift(true);
+        h.key(Key::Tab);
+        h.hold_shift(false);
+        assert_eq!(h.app.section, 0, "Shift+Tab 切回上一节");
+
+        h.key(Key::PageDown);
+        h.frame();
+        assert!(h.app.offset > 0.0, "PageDown 向下翻一屏");
+        h.key(Key::PageUp);
+        h.frame();
+        assert_eq!(h.app.offset, 0.0, "PageUp 回到顶部");
     }
 
     fn search_store() -> Store {
