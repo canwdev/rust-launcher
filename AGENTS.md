@@ -6,11 +6,14 @@
 直接绘制，CPU 光栅化，没有 WebView、HTML 或前端构建。把程序、文件和文件夹连同图标列在页面里，
 单击启动；界面提供两种布局——**分页**（顶部页签 + 单页网格）与**卷轴**（所有页纵向连成一条，页签吸顶）。
 
-`README.md` 面向用户，路线、现状与交接见 [`docs/PLAN.md`](docs/PLAN.md)，界面规则见 [`docs/UI.md`](docs/UI.md)，数据规则见 [`docs/DATA.md`](docs/DATA.md)。
+`README.md` 面向用户，界面规则见 [`docs/UI.md`](docs/UI.md)，数据规则见 [`docs/DATA.md`](docs/DATA.md)。
 
-当前 MVP 与 P1（M6/M7，按用户要求不做运行时长/停止进程）及 M8 的外观/可访问性/输入部分已完成；
-下一步按 `docs/PLAN.md` 做 R0 真窗口验收与 M8 打包发布。真窗口已测首帧/内存/空闲、单实例与关闭到托盘；
-资源管理器真实 OLE 拖放、UAC 弹窗、共用数据文件、中文输入法、全局热键实按、多屏高 DPI 仍待手工验收。
+当前 MVP、P1（按用户要求不做运行时长/停止进程）与 R0 真窗口验收中的多数项已完成；设置已按 mygo 红框
+功能补齐（强调色、程序图标、窗口标题、开机自启动、可配置全局快捷键、窗口位置、滚轮切页、托盘专用、
+检查可用性、CLaunch 迁移等），FAB 提供系统常用与运行中的窗口，窗口改为自绘顶栏，条目单击直接启动，
+并接入 GitHub 公开 release 自动更新与 Actions 自动构建。真窗口已测首帧/内存/空闲、单实例与关闭到托盘；
+资源管理器真实 OLE 拖放、UAC 弹窗、共用数据文件、中文输入法、全局热键实按、多屏高 DPI 仍待手工验收；
+打包发布待做。
 
 ## 语言
 
@@ -69,9 +72,9 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 ## 测试
 
 - 行为测试用 `cpui-test` 的 `Harness`：不开窗口，按角色/文字找控件，也能 `click_at`、`scroll_at`、`key`。
-- 81 个用例：42 个界面行为 + 6 张快照 + 5 个图标缓存 + 7 个启动计划 + 13 个数据读写 + 2 个偏好 +
-  2 个桌面集成 + 4 个 Windows 平台（真抽 `shell32.dll` / Shell 命名空间图标、建回收站系统菜单、
-  真 `ShellExecuteExW` 启动）。
+- 101 个用例：56 个界面行为 + 6 张快照 + 2 个 CLaunch 导入 + 5 个图标缓存 + 7 个启动计划 +
+  13 个数据读写 + 3 个偏好 + 3 个更新 + 2 个桌面集成 + 4 个 Windows 平台（真抽 `shell32.dll` / Shell 命名空间图标、
+  建回收站系统菜单、真 `ShellExecuteExW` 启动）。
   **吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。搜索是卷轴视图的过滤层，改 `view_cells` /
   `frame_sections` 也要重跑命中与右键测试。
 - 快照按系统各存一份（`tests/snapshots/windows/`）：`scroll`、`scroll-sticky`、`paged`、`blank-slots`、
@@ -102,9 +105,10 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
   `close_requested` 里不能直接隐藏，先设 `hide_requested` 用保存的 `Waker::wake()` 叫醒 `update` 再
   `app.hide_window(Window::MAIN)`；返回 `false` 才能留住窗口。再次显示窗口统一走
   `desktop::window_options(&prefs)`。
-- **偏好与数据分开**：窗口位置/大小/最大化、主题、图标大小、布局、搜索范围只写 `rust-launcher-state.json`；
-  不要把启动器私有字段加进 mygo 的 `go-launcher-data.json`。主数据里的 `background_on_close` / `always_on_top` /
-  `auto_hide` / `absolute_paths` 由设置面板改并随主数据保存。`--demo` 不写偏好。
+- **偏好与数据分开**：窗口位置/大小/最大化、主题、强调色、图标大小、布局、搜索范围、滚轮切页、托盘专用、
+  全局快捷键、窗口标题、窗口位置偏好只写 `rust-launcher-state.json`；不要把启动器私有字段加进 mygo 的
+  `go-launcher-data.json`。主数据里的 `background_on_close` / `always_on_top` / `auto_hide` / `absolute_paths`
+  由设置面板改并随主数据保存；开户自启动读写注册表 Run 项。`--demo` 不写偏好。
 - **Shell 与图标**：Shell 菜单/属性/打开所在文件夹全在后台线程（界面只发 `Action`）；`IContextMenu`/`IShellFolder`
   等 vtable 手写按顺序抄 mygo；自定义图标收进 `custom-icons/`、自动更新写 `cached-icons/`，都是和 mygo 同形的 PNG。
   网址/`shell:`/`::{CLSID}` 不按基准目录解析。
@@ -141,10 +145,13 @@ src/icons.rs     图标：LRU 位图缓存（按路径+修改时间）与后台�
 src/launch.rs    启动：条目 → 目标/参数/目录/提权
 src/platform/    Win32 集中处（windows.rs），非 Windows 走 other.rs 桩
 src/desktop.rs   单实例、全局快捷键、托盘、内置图标、窗口选项
-src/prefs.rs     启动器偏好：窗口位置/大小/最大化与主题
+src/prefs.rs     启动器偏好：窗口、主题/强调色、程序图标、快捷键、标题、滚轮切页等
+src/claunch.rs   从 CLaunch.ini 导入页面
+src/updater.rs   GitHub 公开 release 自动更新（检查/下载/校验/退出后替换重启）
+src/updater/update.ps1  退出后替换 exe 并重启的 PowerShell 脚本
+.github/workflows CI 与 tag 自动构建/发布
 scripts/         dev.cmd / build.cmd（.winc/run.json 调用它们）
 .winc/run.json   dev 与 build 两个运行配置
-docs/PLAN.md     路线、里程碑、现状与交接
 docs/UI.md       布局、几何、吸顶、测试
 docs/DATA.md     数据文件字段、读写规则与兼容策略
 tests/snapshots/ 界面参考图（按系统分目录）

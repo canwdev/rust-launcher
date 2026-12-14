@@ -211,7 +211,7 @@ impl Icons {
 /// `mygo-launcher-data/custom-icons/`，返回与 mygo 同形的相对路径。
 ///
 /// 这样数据文件里的 `icon` 字段与 mygo 兼容：两边都能直接显示这张 PNG。
-pub fn import_custom_icon(base: &Path, source: &Path, index: u32) -> Result<String, String> {
+pub fn import_custom_icon(base: &Path, source: &Path, index: i32) -> Result<String, String> {
     export_icon(base, "custom-icons", source, index, "写自定义图标失败")
 }
 
@@ -224,7 +224,7 @@ fn export_icon(
     base: &Path,
     folder: &str,
     source: &Path,
-    index: u32,
+    index: i32,
     write_error: &str,
 ) -> Result<String, String> {
     let source_text = source.to_string_lossy();
@@ -242,7 +242,7 @@ fn export_icon(
         }
         data
     } else {
-        let Some((w, h, rgba)) = platform::icon_rgba(&source_text, ICON_PX, index as i32) else {
+        let Some((w, h, rgba)) = platform::icon_rgba(&source_text, ICON_PX, index) else {
             return Err(if index > 0 {
                 String::from("这个图标序号不存在")
             } else {

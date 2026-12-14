@@ -2,19 +2,18 @@
 //!
 //! 无头测试用 [`DesktopState::headless`]，不碰系统托盘与热键。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cpui::{Bitmap, Options, Shortcut, Waker};
 use cpui_desktop::{
     Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
 };
 
-use crate::prefs::Prefs;
+use crate::platform;
+use crate::prefs::{APP_TITLE, Prefs, WindowPosition};
 
 /// 应用 id：单实例、热键与托盘共用同一个名字。
 pub const APP_ID: &str = "dev.rust-launcher.app";
-/// 全局唤出/收起快捷键。
-pub const HOTKEY: &str = "mod-shift-space";
 
 /// 一次 `update` 从系统收到的东西。
 pub struct DesktopEvents {
@@ -29,8 +28,12 @@ pub struct DesktopEvents {
 pub struct DesktopState {
     instance: Option<SingleInstance>,
     shortcuts: Option<GlobalShortcuts>,
+    /// 当前在系统里注册着的全局快捷键。
+    registered: Option<Shortcut>,
     tray: Option<Tray>,
     tray_tried: bool,
+    title: String,
+    app_icon: Bitmap,
 }
 
 impl DesktopState {
@@ -41,8 +44,11 @@ impl DesktopState {
         DesktopState {
             instance,
             shortcuts,
+            registered: None,
             tray: None,
             tray_tried: false,
+            title: String::from(APP_TITLE),
+            app_icon: app_icon(),
         }
     }
 
@@ -51,17 +57,67 @@ impl DesktopState {
         DesktopState {
             instance: None,
             shortcuts: None,
+            registered: None,
             tray: None,
             tray_tried: true,
+            title: String::from(APP_TITLE),
+            app_icon: app_icon(),
         }
     }
 
     pub fn can_background(&self) -> bool {
-        self.tray.is_some() || self.shortcuts.is_some()
+        self.tray.is_some() || self.registered.is_some()
     }
 
-    /// 注册唤醒器、收集第二实例参数 / 托盘事件 / 热键，并在首次调用时创建托盘。
-    pub fn poll(&mut self, waker: Waker) -> DesktopEvents {
+    /// 换一个全局快捷键：空会清掉；新键被系统拒绝时把旧的装回去。
+    pub fn set_shortcut(&mut self, shortcut: Option<Shortcut>) -> Result<(), String> {
+        if self.registered == shortcut {
+            return Ok(());
+        }
+        let old = self.registered;
+        let Some(api) = &self.shortcuts else {
+            self.registered = shortcut;
+            return Ok(());
+        };
+        if let Some(old) = old {
+            api.unregister(old);
+        }
+        if let Some(new) = shortcut
+            && let Err(error) = api.register(new, "显示或隐藏启动器")
+        {
+            if let Some(old) = old
+                && api.register(old, "显示或隐藏启动器").is_ok()
+            {
+                self.registered = Some(old);
+            }
+            return Err(error.to_string());
+        }
+        self.registered = shortcut;
+        Ok(())
+    }
+
+    /// 更换程序图标（窗口与托盘）：用户选了图标时用那张图，空则回到内置图标。
+    pub fn set_app_icon(&mut self, icon: Bitmap) {
+        self.app_icon = icon;
+        if let Some(tray) = &self.tray {
+            tray.set_icon(&self.app_icon);
+        }
+    }
+
+    /// 更新托盘提示的窗口标题。
+    pub fn set_title(&mut self, title: &str) {
+        if self.title == title {
+            return;
+        }
+        self.title = title.to_string();
+        if let Some(tray) = &self.tray {
+            tray.set_tooltip(&self.title);
+        }
+    }
+
+    /// 注册唤醒器、收集第二实例参数 / 托盘事件 / 热键；`want_tray` 为真时维持托盘图标，
+    /// 关掉「关闭后在托盘运行」时撤掉它。
+    pub fn poll(&mut self, waker: Waker, want_tray: bool) -> DesktopEvents {
         let mut activations = Vec::new();
         if let Some(instance) = &self.instance {
             instance.wake_with(waker.clone());
@@ -93,11 +149,15 @@ impl DesktopState {
             }
         }
 
-        if !self.tray_tried {
+        if !want_tray && self.tray.is_some() {
+            self.tray = None;
+            self.tray_tried = false;
+        }
+        if want_tray && !self.tray_tried {
             self.tray_tried = true;
-            if let Ok(tray) = Tray::new(APP_ID, &app_icon()) {
+            if let Ok(tray) = Tray::new(APP_ID, &self.app_icon) {
                 tray.wake_with(waker);
-                tray.set_tooltip("Rust Launcher");
+                tray.set_tooltip(&self.title);
                 tray.set_menu(
                     &TrayMenu::new()
                         .item(TrayItem::new("open", "打开"))
@@ -121,15 +181,23 @@ impl DesktopState {
     }
 }
 
-/// 主窗口选项：套用记住的位置/大小/最大化与主题，并用内置图标。
-pub fn window_options(prefs: &Prefs) -> Options {
-    let mut options = Options::new("Rust Launcher")
-        .size(prefs.window.width, prefs.window.height)
+/// 主窗口选项：自绘窗口（无系统标题栏），套用记住的位置/大小/最大化、主题与标题。
+pub fn window_options(prefs: &Prefs, base: &Path) -> Options {
+    let (width, height) = (prefs.window.width, prefs.window.height);
+    let mut options = Options::new(prefs.window_title())
+        .size(width, height)
         .min_size(crate::prefs::MIN_W, crate::prefs::MIN_H)
         .app_id(APP_ID)
         .appearance(prefs.theme.appearance())
-        .icon(app_icon());
-    if let (Some(x), Some(y)) = (prefs.window.x, prefs.window.y) {
+        .decorations(false)
+        .skip_taskbar(prefs.tray_only)
+        .icon(app_icon_for(prefs, base));
+    let placed = match prefs.window_position {
+        WindowPosition::Last => prefs.window.x.zip(prefs.window.y),
+        WindowPosition::Center => platform::place_window(width, height, false),
+        WindowPosition::Cursor => platform::place_window(width, height, true),
+    };
+    if let Some((x, y)) = placed {
         options = options.position(x, y);
     } else {
         options = options.centered();
@@ -140,8 +208,33 @@ pub fn window_options(prefs: &Prefs) -> Options {
     options
 }
 
-pub fn parse_hotkey() -> Option<Shortcut> {
-    Shortcut::parse(HOTKEY)
+pub fn parse_shortcut(text: &str) -> Option<Shortcut> {
+    Shortcut::parse(text)
+}
+
+/// 程序图标：用户选的 PNG（custom-icons 下的相对路径或绝对路径），否则内置图标。
+pub fn app_icon_for(prefs: &Prefs, base: &Path) -> Bitmap {
+    if !prefs.app_icon.trim().is_empty() {
+        let path = resolve_pref_path(base, &prefs.app_icon);
+        if let Ok(data) = std::fs::read(path)
+            && let Ok(bitmap) = Bitmap::from_png(&data)
+        {
+            return bitmap;
+        }
+    }
+    app_icon()
+}
+
+/// 偏好里保存的相对路径（形如 `./mygo-launcher-data/custom-icons/x.png`）解析成磁盘路径。
+pub fn resolve_pref_path(base: &Path, stored: &str) -> PathBuf {
+    let trimmed = stored.trim();
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
 }
 
 /// 内置应用图标：圆角方块里四格，和启动器的网格对应。
@@ -204,14 +297,9 @@ fn draw_icon(size: u32) -> Bitmap {
     Bitmap::from_rgba(size, size, rgba).expect("内置图标尺寸正确")
 }
 
-/// 创建热键对象并注册唤出键；失败（没有桌面会话或被别的程序占了）返回 `None`。
+/// 创建全局快捷键对象；具体注册由设置决定（默认不设置）。
 pub fn acquire_shortcuts() -> Option<GlobalShortcuts> {
-    let shortcuts = GlobalShortcuts::new(APP_ID).ok()?;
-    let summon = parse_hotkey()?;
-    shortcuts
-        .register(summon, "显示或隐藏 Rust Launcher")
-        .ok()?;
-    Some(shortcuts)
+    GlobalShortcuts::new(APP_ID).ok()
 }
 
 #[cfg(test)]
@@ -235,13 +323,18 @@ mod tests {
                 maximized: true,
             },
             theme: ThemePref::Dark,
+            title: String::from("My Launcher"),
+            tray_only: true,
             ..Prefs::default()
         };
-        let options = window_options(&prefs);
+        let options = window_options(&prefs, Path::new("."));
         assert_eq!(options.size, (1024.0, 700.0));
         assert_eq!(options.position, Some((40.0, 60.0)));
+        assert_eq!(options.title, "My Launcher");
         assert!(options.maximized);
+        assert!(!options.decorations, "窗口自绘，不用系统标题栏");
+        assert!(options.skip_taskbar, "不在任务栏显示交给窗口创建选项");
         assert!(options.icon.is_some());
-        assert!(parse_hotkey().is_some());
+        assert!(parse_shortcut("ctrl-alt-space").is_some());
     }
 }

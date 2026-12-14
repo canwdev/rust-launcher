@@ -39,3 +39,50 @@ pub fn show_properties(_path: &str, _owner: isize) -> Result<(), String> {
 pub fn show_system_menu(_path: &str, _owner: isize) -> Result<(), String> {
     Err(String::from("只有 Windows 支持系统右键菜单"))
 }
+
+/// 开机自启动：非 Windows 不支持。
+pub fn open_at_login() -> bool {
+    false
+}
+
+pub fn set_open_at_login(_enabled: bool) -> Result<(), String> {
+    Err(String::from("这个平台还不支持开机自启动"))
+}
+
+/// 按指针或屏幕中央放置窗口：非 Windows 交给系统居中。
+pub fn place_window(_width: f32, _height: f32, _at_cursor: bool) -> Option<(f32, f32)> {
+    None
+}
+
+/// 从任务栏隐藏：非 Windows 不支持。
+pub fn set_skip_taskbar(_hwnd: isize, _on: bool) {}
+
+/// 一个开着可见窗口的程序（非 Windows 没有）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningWindow {
+    pub name: String,
+    pub title: String,
+    pub path: String,
+}
+
+/// 列出运行中的窗口：非 Windows 不支持。
+pub fn running_windows() -> Vec<RunningWindow> {
+    Vec::new()
+}
+
+/// 系统图标选择对话框：非 Windows 不支持。
+pub fn pick_icon_dialog(
+    _owner: isize,
+    _start_path: &str,
+    _start_index: i32,
+) -> Option<(String, i32)> {
+    None
+}
+
+/// HTTPS GET：非 Windows 不支持。
+pub fn http_get(_url: &str, _headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    Err(String::from("这个平台还不支持网络更新"))
+}
+
+/// 换窗口图标：非 Windows 不支持。
+pub fn set_window_icon(_hwnd: isize, _width: u32, _height: u32, _rgba: &[u8]) {}

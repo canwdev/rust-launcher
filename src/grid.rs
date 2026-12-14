@@ -18,10 +18,12 @@ pub const SECTION_GAP: f32 = 10.0;
 /// 网格四周留白：左右对齐、顶部一点、底部留给加号。
 pub const PAD_X: f32 = 10.0;
 pub const PAD_TOP: f32 = 8.0;
-pub const PAD_BOTTOM: f32 = 18.0;
+pub const PAD_BOTTOM: f32 = 68.0;
 
 /// 图标与名字之间的距离。
 pub const CELL_GAP: f32 = 6.0;
+/// 右侧滚动条的占位宽度（与 CPUI 的 BAR_WIDE + 2×BAR_INSET 一致），吸顶页签让开它。
+pub const SCROLLBAR_ROOM: f32 = 14.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

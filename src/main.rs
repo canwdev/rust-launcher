@@ -4,6 +4,7 @@
 //! 几何、命中与缓存照 mygo 1.0 的规矩自己算，不从控件反读。
 
 mod app;
+mod claunch;
 mod desktop;
 mod grid;
 mod icons;
@@ -11,6 +12,7 @@ mod launch;
 mod platform;
 mod prefs;
 mod store;
+mod updater;
 
 use app::Launcher;
 
@@ -27,7 +29,12 @@ fn main() -> Result<(), cpui::Error> {
         }
     };
     let shortcuts = desktop::acquire_shortcuts();
-    let options = desktop::window_options(&prefs);
+    let mut options = desktop::window_options(&prefs, &base);
+    // 开机自启动的条目带 `--background`：先在后台藏着，等托盘或快捷键唤出。
+    let background = std::env::args().any(|arg| arg == "--background");
+    if background {
+        options = options.visible(false);
+    }
     // `--demo`：用演示数据开窗，不读真实数据文件（截图与手工验证用）。
     let demo = std::env::args().any(|arg| arg == "--demo");
     let mut launcher = if demo {

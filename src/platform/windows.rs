@@ -2,33 +2,58 @@
 //!
 //! 只有 M1 需要的这几样；托盘、单实例、全局快捷键属 M4（`cpui-desktop`）。
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, POINT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, HWND, LPARAM, POINT,
+};
+use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HBITMAP, HDC, ReleaseDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC,
+};
+use windows_sys::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
     CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    CMF_NORMAL, CMINVOKECOMMANDINFO, ExtractIconExW, ILFree, SEE_MASK_INVOKEIDLIST,
+    CMF_NORMAL, CMINVOKECOMMANDINFO, ExtractIconExW, ILFree, PickIconDlg, SEE_MASK_INVOKEIDLIST,
     SEE_MASK_NOCLOSEPROCESS, SHBindToParent, SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW,
     SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGetFileInfoW, SHParseDisplayName, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, CreateWindowExW, DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos,
-    GetIconInfo, GetMenuItemCount, HICON, ICONINFO, PostMessageW, SW_SHOWNORMAL,
-    SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL, WS_POPUP,
+    CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DestroyIcon, DestroyMenu, DestroyWindow,
+    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetIconInfo, GetMenuItemCount, GetWindow,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
+    ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOWNA,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
-use windows_sys::core::GUID;
+use windows_sys::core::{BOOL, GUID};
 
 /// 图标里最长的一边；超过这个尺寸的按不认识的图标处理，别为一张怪图分配几百 MB。
 const MAX_ICON_SIDE: i32 = 1024;
@@ -830,6 +855,589 @@ impl Drop for PersistFile {
                 unsafe { std::mem::transmute(release) };
             unsafe { release(self.0) };
         }
+    }
+}
+
+/// 把 RGBA 位图做成 HICON 换到窗口上（设置里改程序图标后立即生效）。
+pub fn set_window_icon(hwnd: isize, width: u32, height: u32, rgba: &[u8]) {
+    if hwnd == 0 || width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+        return;
+    }
+    unsafe {
+        let hwnd = hwnd as HWND;
+        let dc = GetDC(null_mut());
+        let _dc = OwnedDc(dc);
+        let header = dib_header(width as i32, height as i32, 32);
+        let mut bits: *mut c_void = null_mut();
+        let color = CreateDIBSection(dc, &header, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if color.is_null() || bits.is_null() {
+            if !color.is_null() {
+                DeleteObject(color);
+            }
+            return;
+        }
+        let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), rgba.len());
+        for (src, out) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            let alpha = u32::from(src[3]);
+            out[0] = ((u32::from(src[2]) * alpha) / 255) as u8;
+            out[1] = ((u32::from(src[1]) * alpha) / 255) as u8;
+            out[2] = ((u32::from(src[0]) * alpha) / 255) as u8;
+            out[3] = src[3];
+        }
+        let mask = CreateBitmap(width as i32, height as i32, 1, 1, null());
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(color);
+        if !mask.is_null() {
+            DeleteObject(mask);
+        }
+        if icon.is_null() {
+            return;
+        }
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+    }
+}
+
+/// 开机自启动的注册表位置与值名（当前用户的 Run 项）。
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "Rust Launcher";
+
+/// 读当前用户 Run 项里有没有本程序的自启动条目。
+pub fn open_at_login() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        let sub = wide(RUN_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return false;
+        }
+        let _key = RegKey(key);
+        let name = wide(RUN_VALUE);
+        let mut kind: u32 = 0;
+        let mut size: u32 = 0;
+        RegQueryValueExW(key, name.as_ptr(), null(), &mut kind, null_mut(), &mut size) == 0
+            && size > 0
+    }
+}
+
+/// 增加或删除开机自启动的 Run 条目；登录时用 `--background` 在后台启动。
+pub fn set_open_at_login(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        let sub = wide(RUN_KEY);
+        let error = RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+        if error != 0 {
+            return Err(format!("打开启动项注册表失败（错误码 {error}）"));
+        }
+        let _key = RegKey(key);
+        let name = wide(RUN_VALUE);
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("找不到程序路径：{e}"))?;
+            let command = format!("\"{}\" --background", exe.display());
+            let data: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+            let bytes = data.len() * 2;
+            let error = RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                bytes as u32,
+            );
+            if error != 0 {
+                return Err(format!("写启动项失败（错误码 {error}）"));
+            }
+        } else {
+            let error = RegDeleteValueW(key, name.as_ptr());
+            if error != 0 && error != ERROR_FILE_NOT_FOUND {
+                return Err(format!("删启动项失败（错误码 {error}）"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run 项的手柄，离开作用域就关掉。
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+/// 按窗口位置偏好算初始坐标（逻辑像素）：指针处或指针所在屏幕中央，并夹在工作区内。
+pub fn place_window(width: f32, height: f32, at_cursor: bool) -> Option<(f32, f32)> {
+    unsafe {
+        let mut cursor = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut cursor) == 0 {
+            return None;
+        }
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = std::mem::zeroed::<MONITORINFO>();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            let dpi = GetDpiForSystem();
+            if dpi == 0 { 96 } else { dpi }
+        };
+        let scale = dpi as f32 / 96.0;
+        let work = info.rcWork;
+        let (work_x, work_y) = (work.left as f32 / scale, work.top as f32 / scale);
+        let (work_w, work_h) = (
+            (work.right - work.left) as f32 / scale,
+            (work.bottom - work.top) as f32 / scale,
+        );
+        let (cursor_x, cursor_y) = (cursor.x as f32 / scale, cursor.y as f32 / scale);
+        let (x, y) = if at_cursor {
+            (cursor_x - width / 2.0, cursor_y - height / 2.0)
+        } else {
+            (
+                work_x + (work_w - width) / 2.0,
+                work_y + (work_h - height) / 2.0,
+            )
+        };
+        Some((
+            clamp_axis(x, width, work_x, work_w),
+            clamp_axis(y, height, work_y, work_h),
+        ))
+    }
+}
+
+fn clamp_axis(pos: f32, size: f32, start: f32, span: f32) -> f32 {
+    if size >= span {
+        start
+    } else {
+        pos.max(start).min(start + span - size)
+    }
+}
+
+/// 切换窗口是否从任务栏隐藏（托盘专用模式）。
+pub fn set_skip_taskbar(hwnd: isize, on: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = hwnd as HWND;
+        let visible = IsWindowVisible(hwnd) != 0;
+        if visible {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if on {
+            style = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        } else {
+            style &= !WS_EX_TOOLWINDOW;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if visible {
+            ShowWindow(hwnd, SW_SHOWNA);
+        }
+    }
+}
+
+/// 一个开着可见窗口的程序，供 FAB「运行中的窗口」列出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningWindow {
+    pub name: String,
+    pub title: String,
+    pub path: String,
+}
+
+thread_local! {
+    static WINDOW_SCAN: RefCell<Option<Vec<RunningWindow>>> = const { RefCell::new(None) };
+}
+static WINDOW_SCAN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 列出有可见顶层窗口的程序（按可执行文件去重，当前进程与系统宿主跳过）。
+pub fn running_windows() -> Vec<RunningWindow> {
+    let _guard = WINDOW_SCAN_LOCK.lock();
+    WINDOW_SCAN.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+    unsafe {
+        EnumWindows(Some(enum_window_proc), 0);
+    }
+    WINDOW_SCAN
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default()
+}
+
+unsafe extern "system" fn enum_window_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_TOOLWINDOW != 0 {
+            return 1;
+        }
+        // 有 owner 的窗口是对话框/弹出窗，程序由它的宿主窗口代表。
+        if !GetWindow(hwnd, 4).is_null() {
+            return 1;
+        }
+        let title = window_title(hwnd);
+        if title.is_empty() || title == "Program Manager" {
+            return 1;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            14,
+            (&raw mut cloaked).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return 1;
+        }
+        let Some(path) = process_image(pid) else {
+            return 1;
+        };
+        let base = Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "textinputhost.exe"
+                | "shellexperiencehost.exe"
+                | "startmenuexperiencehost.exe"
+                | "searchhost.exe"
+                | "lockapp.exe"
+                | "applicationframehost.exe"
+        ) {
+            return 1;
+        }
+        let name = Path::new(&path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&base)
+            .to_string();
+        let lower = path.to_ascii_lowercase();
+        let _ = WINDOW_SCAN.try_with(|cell| {
+            if let Ok(mut scan) = cell.try_borrow_mut()
+                && let Some(list) = scan.as_mut()
+            {
+                if list
+                    .iter()
+                    .any(|entry| entry.path.to_ascii_lowercase() == lower)
+                {
+                    return;
+                }
+                list.push(RunningWindow { name, title, path });
+            }
+        });
+    }
+    1
+}
+
+fn window_title(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if got <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..got as usize])
+            .trim()
+            .to_string()
+    }
+}
+
+fn process_image(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// 系统自带的「更改图标」对话框（PickIconDlg），返回选中的文件与图标序号。
+pub fn pick_icon_dialog(owner: isize, start_path: &str, start_index: i32) -> Option<(String, i32)> {
+    let mut buf = vec![0u16; 1024];
+    let start: Vec<u16> = start_path.encode_utf16().collect();
+    let len = start.len().min(buf.len() - 1);
+    buf[..len].copy_from_slice(&start[..len]);
+    let mut index: i32 = start_index;
+    let ok = unsafe {
+        PickIconDlg(
+            owner as HWND,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut index,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    (!path.is_empty()).then_some((path, index))
+}
+
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// 最小的 HTTPS GET：用于检查 GitHub release 与下载更新包；最多跟 5 次重定向。
+pub fn http_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        let (status, location, body) = http_get_once(&current, headers)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) && !location.is_empty() {
+            current = resolve_redirect(&current, &location)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        return Ok(body);
+    }
+    Err(String::from("重定向次数过多"))
+}
+
+fn http_get_once(url: &str, headers: &[(&str, &str)]) -> Result<(u32, String, Vec<u8>), String> {
+    let (host, port, path, secure) = parse_url(url)?;
+    let agent = wide("rust-launcher");
+    let session = WinHttpHandle(unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err(String::from("打不开 WinHTTP 会话"));
+    }
+    unsafe {
+        WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000);
+    }
+    let host_w = wide(&host);
+    let connection = WinHttpHandle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
+    if connection.0.is_null() {
+        return Err(format!("连不上 {host}"));
+    }
+    let verb = wide("GET");
+    let object = wide(&path);
+    let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+    let request = WinHttpHandle(unsafe {
+        WinHttpOpenRequest(
+            connection.0,
+            verb.as_ptr(),
+            object.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        )
+    });
+    if request.0.is_null() {
+        return Err(String::from("建不出 HTTP 请求"));
+    }
+    let mut header_text = String::from("Accept: */*\r\nUser-Agent: rust-launcher\r\n");
+    for (name, value) in headers {
+        header_text.push_str(name);
+        header_text.push_str(": ");
+        header_text.push_str(value);
+        header_text.push_str("\r\n");
+    }
+    let header_w: Vec<u16> = header_text.encode_utf16().collect();
+    let sent = unsafe {
+        WinHttpSendRequest(
+            request.0,
+            header_w.as_ptr(),
+            header_w.len() as u32,
+            null(),
+            0,
+            0,
+            0,
+        )
+    };
+    if sent == 0 {
+        return Err(format!("HTTP 请求失败（{}）", unsafe {
+            GetLastError()
+        }));
+    }
+    if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
+        return Err(format!("收不到 HTTP 响应（{}）", unsafe {
+            GetLastError()
+        }));
+    }
+    let mut status: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    let status_ok = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&raw mut status).cast::<c_void>(),
+            &mut size,
+            null_mut(),
+        )
+    };
+    if status_ok == 0 {
+        return Err(String::from("读不到 HTTP 状态码"));
+    }
+    let mut location = String::new();
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        let mut buf = vec![0u16; 2048];
+        let mut bytes = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_LOCATION,
+                null(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut bytes,
+                null_mut(),
+            )
+        };
+        if ok != 0 {
+            let len = (bytes as usize / 2).min(buf.len());
+            location = String::from_utf16_lossy(&buf[..len]);
+        }
+    }
+    let mut body = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let mut available: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
+            return Err(format!("读取 HTTP 响应失败（{}）", unsafe {
+                GetLastError()
+            }));
+        }
+        if available == 0 {
+            break;
+        }
+        let want = usize::try_from(available)
+            .unwrap_or(chunk.len())
+            .min(chunk.len());
+        let mut read: u32 = 0;
+        if unsafe {
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast::<c_void>(),
+                want as u32,
+                &mut read,
+            )
+        } == 0
+        {
+            return Err(format!("读取 HTTP 响应失败（{}）", unsafe {
+                GetLastError()
+            }));
+        }
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+    }
+    Ok((status, location, body))
+}
+
+fn parse_url(url: &str) -> Result<(String, u16, String, bool), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| String::from("更新地址不是 http/https URL"))?;
+    let secure = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(String::from("更新地址不是 http/https URL"));
+    };
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..slash];
+    let path = if slash < rest.len() {
+        rest[slash..].to_string()
+    } else {
+        String::from("/")
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => (
+            host.to_string(),
+            port.parse::<u16>().map_err(|e| e.to_string())?,
+        ),
+        _ => (authority.to_string(), if secure { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err(String::from("更新地址缺少主机名"));
+    }
+    Ok((host, port, path, secure))
+}
+
+fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    let (scheme, rest) = base
+        .split_once("://")
+        .ok_or_else(|| String::from("更新地址无效"))?;
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..slash];
+    if location.starts_with('/') {
+        Ok(format!("{scheme}://{authority}{location}"))
+    } else {
+        Ok(format!("{scheme}://{authority}/{location}"))
     }
 }
 
