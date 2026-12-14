@@ -32,14 +32,23 @@ fn from_code(value: u8) -> Option<Lang> {
 }
 
 /// 按系统首选语言决定初始语言：`zh*` 用中文，其余用英文。
+///
+/// 测试固定用中文，避免 windows-latest 等英文 CI 环境下中文用例与快照不稳定。
 pub fn system_language() -> Lang {
-    match cpui::preferred_languages()
-        .into_iter()
-        .find(|tag| !tag.trim().is_empty())
+    #[cfg(test)]
     {
-        Some(tag) if tag.to_ascii_lowercase().starts_with("zh") => Lang::Zh,
-        Some(_) => Lang::En,
-        None => Lang::Zh,
+        Lang::Zh
+    }
+    #[cfg(not(test))]
+    {
+        match cpui::preferred_languages()
+            .into_iter()
+            .find(|tag| !tag.trim().is_empty())
+        {
+            Some(tag) if tag.to_ascii_lowercase().starts_with("zh") => Lang::Zh,
+            Some(_) => Lang::En,
+            None => Lang::Zh,
+        }
     }
 }
 
