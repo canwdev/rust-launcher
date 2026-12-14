@@ -1,0 +1,7 @@
+/target
+/build
+*.exe
+*.pdb
+tests/snapshots/**/*.new.png
+tests/snapshots/**/*.diff.png
+/.workbuddy/

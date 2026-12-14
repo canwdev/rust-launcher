@@ -1,0 +1,18 @@
+[package]
+name = "rust-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Windows 桌面启动器，Rust + CPUI"
+license = "MIT"
+
+[dependencies]
+cpui = "=0.3.0"
+
+[dev-dependencies]
+cpui-test = "=0.3.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

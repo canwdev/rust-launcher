@@ -1,0 +1,19 @@
+{
+  // 每项需要 name 和 command；args、cwd、env 为可选项。
+  "configurations": [
+    {
+      "name": "dev",
+      "command": "scripts\\dev.cmd",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "build",
+      "command": "scripts\\build.cmd",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    }
+  ]
+}
