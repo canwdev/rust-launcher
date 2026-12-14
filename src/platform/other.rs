@@ -9,12 +9,7 @@ pub fn icon_rgba(_path: &str, _px: u32, _index: i32) -> Option<(u32, u32, Vec<u8
 }
 
 /// ShellExecuteExW 的替代：非 Windows 不启动程序。
-pub fn shell_execute(
-    _file: &str,
-    _args: &str,
-    _dir: &str,
-    _elevated: bool,
-) -> Result<(), String> {
+pub fn shell_execute(_file: &str, _args: &str, _dir: &str, _elevated: bool) -> Result<(), String> {
     Err(String::from("这个平台还不能启动程序"))
 }
 
@@ -28,4 +23,19 @@ pub struct Shortcut {
     pub target: String,
     pub args: String,
     pub dir: String,
+}
+
+/// 打开所在文件夹：非 Windows 不支持。
+pub fn open_containing(_path: &str, _owner: isize) -> Result<(), String> {
+    Err(String::from("只有 Windows 支持打开所在文件夹"))
+}
+
+/// 显示文件/文件夹属性页。
+pub fn show_properties(_path: &str, _owner: isize) -> Result<(), String> {
+    Err(String::from("只有 Windows 支持属性"))
+}
+
+/// 弹出系统自带右键菜单。
+pub fn show_system_menu(_path: &str, _owner: isize) -> Result<(), String> {
+    Err(String::from("只有 Windows 支持系统右键菜单"))
 }

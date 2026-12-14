@@ -6,7 +6,9 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use cpui::{Bitmap, Waker};
@@ -190,11 +192,162 @@ impl Icons {
         None
     }
 
+    /// 丢掉一张图的缓存，下次用时重新抽（「更新图标」用）。
+    pub fn forget(&self, path: &Path) {
+        let key = Key::of(path);
+        let mut cache = self.cache.borrow_mut();
+        cache.map.remove(&key);
+        cache.pending.remove(&key);
+    }
+
     /// 缓存的张数（含抽不出来的）。测试用。
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.cache.borrow().map.len()
     }
+}
+
+/// 把用户选的图标（图片、`.ico` 或程序/库里的第 `index` 个资源）收进
+/// `mygo-launcher-data/custom-icons/`，返回与 mygo 同形的相对路径。
+///
+/// 这样数据文件里的 `icon` 字段与 mygo 兼容：两边都能直接显示这张 PNG。
+pub fn import_custom_icon(base: &Path, source: &Path, index: u32) -> Result<String, String> {
+    export_icon(base, "custom-icons", source, index, "写自定义图标失败")
+}
+
+/// 与 mygo 同形的自动图标缓存：抽出图标写成 PNG 放进 `cached-icons/`。
+pub fn export_cached_icon(base: &Path, source: &Path) -> Result<String, String> {
+    export_icon(base, "cached-icons", source, 0, "写图标缓存失败")
+}
+
+fn export_icon(
+    base: &Path,
+    folder: &str,
+    source: &Path,
+    index: u32,
+    write_error: &str,
+) -> Result<String, String> {
+    let source_text = source.to_string_lossy();
+    let ext = source
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let png = if ext == "png" {
+        let data = fs::read(source).map_err(|e| format!("图标读不出来：{e}"))?;
+        if data.len() > 8 * 1024 * 1024 {
+            return Err(String::from("图标文件太大"));
+        }
+        if Bitmap::from_png(&data).is_err() {
+            return Err(String::from("这不是一张能读的 PNG 图片"));
+        }
+        data
+    } else {
+        let Some((w, h, rgba)) = platform::icon_rgba(&source_text, ICON_PX, index as i32) else {
+            return Err(if index > 0 {
+                String::from("这个图标序号不存在")
+            } else {
+                String::from("这个文件里没有可用图标")
+            });
+        };
+        encode_png_rgba(w, h, &rgba)
+    };
+    let dir = base.join(crate::store::DATA_DIR).join(folder);
+    fs::create_dir_all(&dir).map_err(|e| format!("建图标目录失败：{e}"))?;
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("icon"));
+    let stem: String = stem
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c => c,
+        })
+        .take(48)
+        .collect();
+    let stem = if stem.trim().is_empty() {
+        String::from("icon")
+    } else {
+        stem
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = format!(
+        "{stem}-{stamp}-{}.png",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    fs::write(dir.join(&name), png).map_err(|e| format!("{write_error}：{e}"))?;
+    Ok(format!("./{}/{folder}/{name}", crate::store::DATA_DIR))
+}
+
+/// 最小 PNG 编码器（8 位 RGBA，zlib 存储块），不引外部依赖。
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend(width.to_be_bytes());
+    ihdr.extend(height.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    let stride = width as usize * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let start = y * stride;
+        let end = (start + stride).min(rgba.len());
+        raw.extend_from_slice(&rgba[start..end]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 16);
+    zlib.extend([0x78, 0x01]);
+    let mut rest = raw.as_slice();
+    loop {
+        let chunk = rest.len().min(65_535);
+        let last = chunk == rest.len();
+        zlib.push(u8::from(last));
+        zlib.extend((chunk as u16).to_le_bytes());
+        zlib.extend((!(chunk as u16)).to_le_bytes());
+        zlib.extend_from_slice(&rest[..chunk]);
+        rest = &rest[chunk..];
+        if last {
+            break;
+        }
+    }
+    zlib.extend(adler32(&raw).to_be_bytes());
+    png_chunk(&mut out, b"IDAT", &zlib);
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend((data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_in = Vec::with_capacity(4 + data.len());
+    crc_in.extend_from_slice(kind);
+    crc_in.extend_from_slice(data);
+    out.extend(crc32(&crc_in).to_be_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
 }
 
 /// 后台线程里做的活：读图或抽图标，然后变成 `Bitmap`。
@@ -265,6 +418,18 @@ mod tests {
     }
 
     #[test]
+    fn png_encoder_round_trips_through_cpui() {
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+        ];
+        let png = encode_png_rgba(2, 2, &rgba);
+        let bitmap = Bitmap::from_png(&png).expect("编出来的 PNG 能被 CPUI 读回");
+        assert_eq!(bitmap.size(), (2, 2));
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    #[test]
     fn a_newer_modification_time_is_another_icon() {
         let key = Key {
             path: String::from("C:\\a.exe"),
@@ -275,5 +440,38 @@ mod tests {
             stamp: 2,
         };
         assert_ne!(key, other);
+    }
+    #[test]
+    fn custom_icon_is_copied_into_the_data_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "rust-launcher-icon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&base).expect("建临时目录");
+        let source = base.join("pick.png");
+        let png = encode_png_rgba(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        );
+        fs::write(&source, png).expect("写源图");
+        let stored = import_custom_icon(&base, &source, 0).expect("能收进自定义图标");
+        assert!(
+            stored.starts_with("./mygo-launcher-data/custom-icons/"),
+            "{stored}"
+        );
+        assert!(stored.ends_with(".png"));
+        let full = base.join(stored.trim_start_matches("./"));
+        assert!(full.exists(), "{}", full.display());
+        let bytes = fs::read(&full).expect("读回图标");
+        let bitmap = Bitmap::from_png(&bytes).expect("读者能解码");
+        assert_eq!(bitmap.size(), (2, 2));
+        assert!(import_custom_icon(&base, &base.join("missing.ico"), 0).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

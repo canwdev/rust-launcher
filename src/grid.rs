@@ -4,6 +4,7 @@
 //! 尺寸取 mygo 的三档（`src/icon_size.go`），卷轴布局与分页布局共用这一套。
 
 use cpui::Rect;
+use serde::{Deserialize, Serialize};
 
 /// 标题栏高度，两种布局共用。
 pub const TOP_BAR_H: f32 = 50.0;
@@ -22,9 +23,11 @@ pub const PAD_BOTTOM: f32 = 18.0;
 /// 图标与名字之间的距离。
 pub const CELL_GAP: f32 = 6.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum IconSize {
     Small,
+    #[default]
     Medium,
     Large,
 }

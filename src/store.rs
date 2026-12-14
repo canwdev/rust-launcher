@@ -235,9 +235,19 @@ impl Store {
             .map_or(0, |category| category.slots.len())
     }
 
-    /// 从一条路径造条目：快捷方式解析出目标、参数与起始位置，名字取文件名。
-    /// 只改内存，不写盘、不碰图标线程。
+    /// 从一条路径造条目：快捷方式解析出目标、参数与起始位置，`.url` 解析出网址，
+    /// 名字取文件名。只改内存，不写盘、不碰图标线程。
     pub fn item_from_path(&self, raw: &Path) -> Option<AppItem> {
+        let raw_text = raw.to_string_lossy().into_owned();
+        if is_shell_target(&raw_text) {
+            let name = default_title(&raw_text);
+            return (!name.is_empty()).then(|| AppItem {
+                guid: new_guid(),
+                name,
+                path: raw_text,
+                ..AppItem::default()
+            });
+        }
         let abs = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
@@ -247,40 +257,116 @@ impl Store {
         if path_text.trim().is_empty() {
             return None;
         }
-        let name = default_title(&path_text);
+        let mut name = default_title(&path_text);
+        if (is_url_file(&path_text) || crate::launch::is_shortcut(&path_text))
+            && let Some(stem) = Path::new(&path_text).file_stem()
+        {
+            name = stem.to_string_lossy().into_owned();
+        }
         if name.is_empty() {
             return None;
         }
-        let mut target = abs.clone();
+        let mut target = path_text.clone();
         let mut args = String::new();
         let mut work_dir = String::new();
         let mut link = String::new();
+        let mut page_url = false;
         if crate::launch::is_shortcut(&path_text)
             && let Ok(shortcut) = platform::resolve_shortcut(&path_text)
             && !shortcut.target.is_empty()
         {
-            target = PathBuf::from(&shortcut.target);
+            target = shortcut.target;
             args = shortcut.args;
             work_dir = shortcut.dir;
             link = self.stored(&abs);
+        } else if is_url_file(&path_text)
+            && let Ok(url) = resolve_internet_shortcut(&abs)
+        {
+            target = url;
+            link = self.stored(&abs);
+            page_url = true;
         }
-        if work_dir.is_empty() {
-            work_dir = target
+        if work_dir.is_empty() && !page_url && !is_shell_target(&target) {
+            work_dir = Path::new(&target)
                 .parent()
                 .map(|parent| parent.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
+        let stored_path = if is_shell_target(&target) {
+            target
+        } else {
+            self.stored(Path::new(&target))
+        };
+        let stored_dir = if work_dir.is_empty() {
+            String::new()
+        } else if is_shell_target(&work_dir) {
+            work_dir
+        } else {
+            self.stored(Path::new(&work_dir))
+        };
         Some(AppItem {
             guid: new_guid(),
             name,
-            path: self.stored(&target),
+            path: stored_path,
             icon: String::new(),
             runtime_ms: 0,
             args,
-            working_dir: self.stored(Path::new(&work_dir)),
+            working_dir: stored_dir,
             run_as_admin: false,
             link,
         })
+    }
+
+    /// 把一条系统位置（回收站、此电脑等 Shell 命名空间）放进页面。
+    pub fn add_location(
+        &mut self,
+        section: usize,
+        at: usize,
+        name: &str,
+        path: &str,
+    ) -> Option<String> {
+        self.insert_item(
+            section,
+            at,
+            AppItem {
+                guid: new_guid(),
+                name: name.to_string(),
+                path: path.to_string(),
+                ..AppItem::default()
+            },
+        )
+    }
+
+    /// 把已有条目里所有路径按新的 `absolute_paths` 设置重写一遍。
+    pub fn convert_paths(&mut self, absolute: bool) {
+        let rewrite = |text: &String, base: &Path| -> String {
+            if text.is_empty() || is_shell_target(text) {
+                return text.clone();
+            }
+            let expanded = expand_env(text);
+            let candidate = Path::new(&expanded);
+            let abs = if candidate.is_absolute() || is_drive_relative(&expanded) {
+                candidate.to_path_buf()
+            } else {
+                base.join(candidate)
+            };
+            let abs_text = abs.to_string_lossy().into_owned();
+            if absolute {
+                abs_text
+            } else if let Ok(rel) = abs.strip_prefix(base) {
+                rel.to_string_lossy().into_owned()
+            } else {
+                env_form(&abs_text).unwrap_or(abs_text)
+            }
+        };
+        let base = self.base.clone();
+        for item in self.apps.values_mut() {
+            item.path = rewrite(&item.path, &base);
+            item.working_dir = rewrite(&item.working_dir, &base);
+            item.icon = rewrite(&item.icon, &base);
+            item.link = rewrite(&item.link, &base);
+        }
+        self.settings.absolute_paths = absolute;
     }
 
     /// 把条目放进池，再插进某一页的 `at` 位置（空白格不算槽位，先占位后挪都不改）。
@@ -504,9 +590,17 @@ impl Store {
     /// 图标来源：用户指定的图标 → 快捷方式 → 目标本身。
     ///
     /// 与 mygo 的 `updateIcon` 同序；它只存 PNG 缓存，这里直接存位图，先按同一顺序找来源。
+    /// Shell 命名空间（回收站、此电脑）交给平台按解析名取图标。
     pub fn icon_source(&self, item: &AppItem) -> Option<PathBuf> {
         for candidate in [&item.icon, &item.link, &item.path] {
             if candidate.is_empty() {
+                continue;
+            }
+            if let Some(shell) = shell_namespace_path(candidate) {
+                return Some(PathBuf::from(shell));
+            }
+            if is_shell_target(candidate) {
+                // 网址和 shell: 目标没有文件图标；快捷方式文件（link）在前面已经拦下。
                 continue;
             }
             let path = self.resolve(candidate);
@@ -526,6 +620,9 @@ impl Store {
         if path.is_empty() {
             return PathBuf::new();
         }
+        if is_shell_target(path) {
+            return PathBuf::from(expand_env(path));
+        }
         let expanded = expand_env(path);
         let candidate = PathBuf::from(&expanded);
         if candidate.is_absolute() {
@@ -541,7 +638,7 @@ impl Store {
     /// 绝对路径 → 存盘形式。`absolute_paths` 为真时原样返回。
     pub fn stored(&self, abs: &Path) -> String {
         let text = abs.to_string_lossy().into_owned();
-        if self.settings.absolute_paths || text.is_empty() {
+        if self.settings.absolute_paths || text.is_empty() || is_shell_target(&text) {
             return text;
         }
         if let Ok(rel) = abs.strip_prefix(&self.base) {
@@ -664,11 +761,124 @@ pub fn parse(data: &[u8], base: &Path, path: &Path) -> Result<Store, String> {
     Ok(store)
 }
 
+/// 网址、`shell:` URI 与 `::{CLSID}` 命名空间：原样交给系统，不当文件路径解析。
+///
+/// 注意 `C:\foo` 和 `C:foo` 是盘符路径，不是 URI。
+pub fn is_shell_target(path: &str) -> bool {
+    let text = path.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if text.starts_with("::") {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("shell:") {
+        return true;
+    }
+    // 协议头：`http://`、`https://`、`mailto:` 等；盘符只有一个字母加冒号。
+    if let Some(colon) = text.find(':') {
+        let scheme = &text[..colon];
+        let looks_drive = scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic();
+        if !looks_drive
+            && !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 只有 Shell 命名空间（`::{}` 与 `shell:`）才按解析名取图标；网址不取。
+fn shell_namespace_path(path: &str) -> Option<String> {
+    let text = path.trim();
+    let lower = text.to_ascii_lowercase();
+    (text.starts_with("::") || lower.starts_with("shell:")).then(|| text.to_string())
+}
+
+/// 可以按序号从里面取图标的文件：`.ico` 与程序/库的图标资源。
+pub fn is_icon_index_target(path: &str) -> bool {
+    let trimmed = path.trim();
+    let ext = Path::new(trimmed)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "ico" | "exe" | "dll" | "ocx" | "cpl" | "scr" | "icl" | "mun"
+    )
+}
+
+/// `.url` 互联网快捷方式，大小写不敏感。
+pub fn is_url_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("url"))
+}
+
+/// 读 `.url` 文件 `[InternetShortcut]` 里的 `URL=`。
+///
+/// 文件是 Explorer 写的 INI，可能是 UTF-8（带或不带 BOM），也可能是 UTF-16LE。
+pub fn resolve_internet_shortcut(path: &Path) -> Result<String, String> {
+    let data = fs::read(path).map_err(|e| format!("读不出网址快捷方式：{e}"))?;
+    if data.len() > 1 << 20 {
+        return Err(String::from("网址快捷方式太大"));
+    }
+    let text = decode_ini_text(&data);
+    let mut in_section = false;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            in_section = rest
+                .find(']')
+                .is_some_and(|end| rest[..end].trim().eq_ignore_ascii_case("InternetShortcut"));
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("URL") {
+            continue;
+        }
+        let url = value.trim().trim_matches('"').trim();
+        if url.is_empty() {
+            break;
+        }
+        return Ok(url.to_string());
+    }
+    Err(String::from(".url 文件里没有 URL"))
+}
+
+fn decode_ini_text(data: &[u8]) -> String {
+    if data.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = data[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    String::from_utf8_lossy(data).into_owned()
+}
+
 /// 条目没有名字时用文件名顶上（`notepad.exe` → `notepad`）。
 pub fn default_title(path: &str) -> String {
     let trimmed = path.trim_end_matches(['\\', '/']);
+    let trimmed = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let trimmed = trimmed.trim_end_matches(['\\', '/']);
     let name = trimmed
-        .rsplit(['\\', '/'])
+        .rsplit(['\\', '/', ':'])
         .next()
         .unwrap_or(trimmed)
         .trim_end_matches(".exe")
@@ -1161,5 +1371,113 @@ mod tests {
         assert!(!store.rename_category(0, "  "), "空名字忽略");
         assert!(store.remove_category(0));
         assert!(!store.remove_category(0), "最后一页留着");
+    }
+    #[test]
+    fn url_files_become_web_items() {
+        let base = temp_dir("url-items");
+        let plain = base.join("Sunshine.url");
+        fs::write(
+            &plain,
+            "[InternetShortcut]\r\nURL=https://192.168.0.100:4790/\r\nIconFile=C:\\x.ico\r\n",
+        )
+        .expect("写 .url");
+        let wide = base.join("宽.url");
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "[internetshortcut]\nurl = \"https://example.com/页面\"\n".encode_utf16() {
+            bytes.extend(unit.to_le_bytes());
+        }
+        fs::write(&wide, bytes).expect("写 UTF-16 .url");
+
+        let mut store = relative(&base);
+        let item = store.item_from_path(&plain).expect("能造出网页条目");
+        assert_eq!(item.name, "Sunshine");
+        assert_eq!(item.path, "https://192.168.0.100:4790/", "path 存网址");
+        assert_eq!(item.working_dir, "", "网页条目没有工作目录");
+        assert_eq!(item.args, "");
+        assert!(item.link.ends_with("Sunshine.url"), "{}", item.link);
+        let guid = store.insert_item(0, 0, item).expect("能插进页面");
+        let stored = store.item(&guid).expect("在池里");
+        let target = crate::launch::plan(&store, stored).expect("能启动");
+        assert_eq!(target.file, "https://192.168.0.100:4790/");
+
+        let second = store.item_from_path(&wide).expect("UTF-16 .url 也能读");
+        assert_eq!(second.path, "https://example.com/页面");
+    }
+
+    #[test]
+    fn shell_targets_do_not_eat_drive_paths() {
+        assert!(is_shell_target("https://example.com/"));
+        assert!(is_shell_target("mailto:a@b.c"));
+        assert!(is_shell_target("shell:AppsFolder"));
+        assert!(is_shell_target("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert!(!is_shell_target("C:\\Windows\\notepad.exe"));
+        assert!(!is_shell_target("C:foo"));
+        assert!(!is_shell_target("notepad.exe"));
+        assert!(!is_shell_target(""));
+
+        let base = temp_dir("shell-icon");
+        let mut store = relative(&base);
+        let recycled = AppItem {
+            path: String::from("::{645FF040-5081-101B-9F08-00AA002F954E}"),
+            ..AppItem::default()
+        };
+        assert_eq!(
+            store.icon_source(&recycled),
+            Some(PathBuf::from("::{645FF040-5081-101B-9F08-00AA002F954E}")),
+            "Shell 命名空间原样交给平台取图标"
+        );
+        let web = AppItem {
+            path: String::from("https://example.com/"),
+            ..AppItem::default()
+        };
+        assert_eq!(store.icon_source(&web), None, "没有快捷方式的网址不取图标");
+        // 网址不接基准目录。
+        store.settings.absolute_paths = false;
+        assert_eq!(
+            store.stored(Path::new("https://example.com/")),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn convert_paths_rewrites_all_fields() {
+        let base = temp_dir("convert-paths");
+        let tools = base.join("tools");
+        fs::create_dir_all(&tools).expect("建目录");
+        let exe = tools.join("note.exe");
+        fs::write(&exe, b"").expect("写文件");
+        let mut store = relative(&base);
+        let guid = store.add_paths_at(0, 0, std::slice::from_ref(&exe))[0].clone();
+        {
+            let stored = store.stored(&exe);
+            let item = store.apps.get_mut(&guid).expect("有条目");
+            item.icon = stored.clone();
+            item.link = stored;
+        }
+        assert_eq!(
+            store.at(0, 0).map(|i| i.path.clone()),
+            Some(String::from("tools\\note.exe"))
+        );
+
+        store.convert_paths(true);
+        let item = store.item(&guid).expect("有条目");
+        assert!(store.settings.absolute_paths);
+        assert_eq!(item.path, exe.to_string_lossy());
+        assert_eq!(item.working_dir, tools.to_string_lossy());
+        assert_eq!(item.icon, exe.to_string_lossy());
+        assert_eq!(item.link, exe.to_string_lossy());
+
+        store.convert_paths(false);
+        let item = store.item(&guid).expect("有条目");
+        assert!(!store.settings.absolute_paths);
+        assert_eq!(
+            item.path,
+            Path::new("tools").join("note.exe").to_string_lossy()
+        );
+        assert_eq!(item.working_dir, "tools");
+        assert_eq!(
+            item.icon,
+            Path::new("tools").join("note.exe").to_string_lossy()
+        );
     }
 }

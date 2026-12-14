@@ -235,6 +235,7 @@ mod tests {
                 maximized: true,
             },
             theme: ThemePref::Dark,
+            ..Prefs::default()
         };
         let options = window_options(&prefs);
         assert_eq!(options.size, (1024.0, 700.0));

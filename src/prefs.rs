@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use cpui::Appearance;
 use serde::{Deserialize, Serialize};
 
+use crate::grid::IconSize;
 use crate::store::DATA_DIR;
 
 pub const STATE_FILE: &str = "rust-launcher-state.json";
@@ -80,11 +81,63 @@ impl WindowState {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// 界面布局偏好；与运行时 `ViewMode` 一一对应。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutPref {
+    Paged,
+    #[default]
+    Scroll,
+}
+
+/// 搜索匹配范围；默认匹配名称与路径，参数可选。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchPrefs {
+    pub path: bool,
+    pub args: bool,
+}
+
+impl Default for SearchPrefs {
+    /// 名称总是参与匹配；路径默认参与，参数默认不参与。
+    fn default() -> SearchPrefs {
+        SearchPrefs {
+            path: true,
+            args: false,
+        }
+    }
+}
+
+impl SearchPrefs {
+    /// 新偏好默认：名称 + 路径参与匹配，参数不参与。
+    pub fn standard() -> SearchPrefs {
+        SearchPrefs::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     pub window: WindowState,
     pub theme: ThemePref,
+    /// 顶栏图标大小；分页/卷轴共用。
+    pub icon_size: IconSize,
+    /// 上次使用的布局；搜索时仍临时切到卷轴。
+    pub layout: LayoutPref,
+    /// 搜索范围。
+    pub search: SearchPrefs,
+}
+
+impl Default for Prefs {
+    fn default() -> Prefs {
+        Prefs {
+            window: WindowState::default(),
+            theme: ThemePref::default(),
+            icon_size: IconSize::default(),
+            layout: LayoutPref::default(),
+            search: SearchPrefs::standard(),
+        }
+    }
 }
 
 impl Prefs {
@@ -101,7 +154,7 @@ impl Prefs {
         match serde_json::from_slice::<Prefs>(&data) {
             Ok(prefs) => Prefs {
                 window: prefs.window.sanitize(),
-                theme: prefs.theme,
+                ..prefs
             },
             Err(_) => Prefs::default(),
         }
@@ -158,6 +211,12 @@ mod tests {
                 maximized: true,
             },
             theme: ThemePref::Dark,
+            icon_size: IconSize::Large,
+            layout: LayoutPref::Paged,
+            search: SearchPrefs {
+                path: false,
+                args: true,
+            },
         };
         prefs.save(&base).expect("能保存");
         assert_eq!(Prefs::load(&base), prefs);
@@ -177,6 +236,7 @@ mod tests {
                 maximized: false,
             },
             theme: ThemePref::Light,
+            ..Prefs::default()
         };
         bad.save(&base).expect("能保存");
         let loaded = Prefs::load(&base);
@@ -184,5 +244,8 @@ mod tests {
         assert_eq!(loaded.window.height, DEFAULT_H);
         assert_eq!(loaded.window.x, None);
         assert_eq!(loaded.theme, ThemePref::Light);
+        assert!(loaded.search.path, "缺键的旧偏好按默认搜索范围");
+        assert_eq!(loaded.layout, LayoutPref::Scroll);
+        assert_eq!(loaded.icon_size, IconSize::Medium);
     }
 }

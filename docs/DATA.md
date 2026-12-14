@@ -54,13 +54,13 @@
 | --- | --- | --- |
 | `guid` | string | 条目 id；缺省时用 `apps` 的键补上 |
 | `name` | string | 显示名；缺省时取路径的文件名（去掉 `.exe`） |
-| `path` | string | 目标路径，可写相对路径或 `%VAR%\…`（见「路径」） |
-| `icon` | string | 用户指定的图标文件；空串表示按来源顺序找 |
-| `runtime_ms` | number | 累计运行时长（毫秒）；M1 原样保留，不覆盖 mygo 写的值 |
+| `path` | string | 目标路径，可写相对路径或 `%VAR%\…`（见「路径」）；`.url` 加入时会解析成网址，Shell 命名空间保留 `::{CLSID}` / `shell:` 形式 |
+| `icon` | string | 用户指定或生成的图标文件（通常为 `./mygo-launcher-data/cached-icons/…png` / `custom-icons/…png`）；空串表示按来源顺序找 |
+| `runtime_ms` | number | 累计运行时长（毫秒）；按用户要求不做计时/停止进程，原样保留，不覆盖 mygo 写的值 |
 | `args` | string | 追加参数；原样交给 shell，不展开环境变量 |
 | `working_dir` | string | 工作目录；空表示不指定 |
 | `run_as_admin` | bool | 为真时固定用 `runas` 启动，由系统弹 UAC |
-| `link` | string | 从哪个快捷方式加入的，留着取图标；空表示没有 |
+| `link` | string | 从哪个 `.lnk` / `.url` 加入的，留着取图标与解析；空表示没有 |
 
 空字符串、`0`、`false` 默认不写回文件（`skip_serializing_if`），读旧文件不受影响。
 
@@ -79,8 +79,8 @@
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `absolute_paths` | 新文件 `true`；老文件缺键 `false` | 存盘时是否写绝对路径 |
-| `auto_time` | `false` | 自动计时（留给后续） |
-| `auto_hide` | `true` | 启动后自动隐藏（留给后续） |
+| `auto_time` | `false` | 自动计时；按用户要求不做，仅原样保留 |
+| `auto_hide` | `true` | 启动条目成功后最小化窗口；设置对话框可改，界面已接线 |
 | `always_on_top` | `false` | 窗口置顶；设置对话框可改，启动与切换时应用 |
 | `background_on_close` | `true` | 关闭后留在托盘；设置对话框可改，界面已接线 |
 
@@ -122,10 +122,10 @@ M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、�
 再由 `Store::save()` 原子落盘（`Launcher` 的持久标志为真时；`--demo` 与测试默认不写盘）。写不进去不
 回滚内存，只在状态栏追加「保存失败：…」。
 
-界面用到的写操作都在 `Store` 上：`item_from_path`（解析 `.lnk`、填名字/参数/工作目录/`link`）、
-`add_paths_at`、`insert_item`、`set_slot`、`fill_blank`、`insert_blank`、`delete_blank`、`move_slot`、
-`move_slot_to`、`duplicate_item`、`remove_item`、`prune_orphans`、`add_category`、
-`duplicate_category`、`rename_category`、`remove_category`。删条目会去掉它在所有页面的引用；删页面或
+界面用到的写操作都在 `Store` 上：`item_from_path`（解析 `.lnk` 与 `.url`、填名字/参数/工作目录/`link`）、
+`add_paths_at`、`add_location`（Shell 命名空间）、`insert_item`、`set_slot`、`fill_blank`、`insert_blank`、
+`delete_blank`、`move_slot`、`move_slot_to`、`duplicate_item`、`remove_item`、`prune_orphans`、`add_category`、
+`duplicate_category`、`rename_category`、`remove_category`、`convert_paths`（批量重写 `path/working_dir/icon/link`）。删条目会去掉它在所有页面的引用；删页面或
 清掉最后一个引用后由 `prune_orphans` 清掉池里没人引用的条目。页面至少留一张。
 
 ## 路径
@@ -134,7 +134,8 @@ M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、�
 （`Store::stored`）：
 
 - `resolve`：先展开 `%VAR%`（变量不存在时原样保留），是绝对路径就原样用；
-  `C:foo` 这类盘符相对路径交给系统；其余相对路径接在基准目录后面。
+  `C:foo` 这类盘符相对路径交给系统；网址、`shell:` URI 与 `::{CLSID}` 命名空间原样交给 shell，
+  不拿基准目录去拼；其余相对路径接在基准目录后面。
 - `stored`：`absolute_paths` 为真时写绝对路径；为假时优先写相对基准目录的路径，
   不在基准目录下就尝试写成 `%VAR%\…`，都不匹配就原样写绝对路径。
 - 可写进 `%VAR%` 的根（最长匹配优先）：`APPDATA`、`LOCALAPPDATA`、`USERPROFILE`、
@@ -143,9 +144,17 @@ M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、�
 
 ## 图标来源
 
-`Store::icon_source` 按顺序找一个存在的路径：`icon`（用户指定）→ `link`（快捷方式）→ `path`（目标）。
+`Store::icon_source` 按顺序找一个存在的路径：`icon`（用户指定/缓存）→ `link`（快捷方式/`.url`）→ `path`（目标）。
 相对路径先按基准目录解析；没有扩展名的裸命令（如 `notepad`）按 `PATH` + `PATHEXT` 找。
+`::{CLSID}` / `shell:` 命名空间原样交给平台抽取图标；网址本身没有文件图标，只有 `link` 的 `.url` 文件可取其图标。
 找不到就画占位图标，不影响启动。
+
+- 添加 `.url` 时解析 `[InternetShortcut]` 的 `URL=`（支持 UTF-8 / UTF-16LE），`path` 存网址、`link` 存 `.url`。
+- 编辑对话框选自定义图标时，图片 / `.ico` / 程序或库的图标序号（`is_icon_index_target`）会被收成 PNG 放进
+  `mygo-launcher-data/custom-icons/`，`icon` 写 `./mygo-launcher-data/custom-icons/<名字>-<时间>-<序号>.png`；
+  与 mygo 同形，两边都能显示。
+- 「更新图标」/「更新全部图标」按 mygo 的同序（`link` 优先于目标）重新抽取，写成 PNG 放进
+  `mygo-launcher-data/cached-icons/`；自定义图标不动。
 
 ## 启动器偏好
 
@@ -155,17 +164,24 @@ rust-launcher 自己的偏好另存在同一数据目录的 `rust-launcher-state
 ```json
 {
   "window": { "x": 120.0, "y": 80.0, "width": 920.0, "height": 640.0, "maximized": false },
-  "theme": "system"
+  "theme": "system",
+  "icon_size": "medium",
+  "layout": "scroll",
+  "search": { "path": true, "args": false }
 }
 ```
 
 - `window`：`x`/`y` 可为 `null`（没记过位置就居中打开）；宽高限制在 640×420 以上，异常值回到 920×640。
 - `theme`：`system` / `light` / `dark`。
 - 读不到、坏了或字段缺失都按默认值走（不写坏文件、不阻断启动）；保存同样先写 `.tmp` 再 `rename`。
-- 在关窗、隐藏到托盘、托盘退出与切换主题时保存；`--demo` 与测试默认不写盘。
+- 图标档位、布局与搜索范围也写在这里：`icon_size`（`small`/`medium`/`large`）、`layout`（`paged`/`scroll`）、
+  `search`（`{ "path": true, "args": false }`）。
+- 在关窗、隐藏到托盘、托盘退出、切换主题/布局/图标大小/搜索范围时保存；窗口位置/大小变化后去抖 700 ms
+  落盘；`--demo` 与测试默认不写盘。
 
 ## 与 mygo 共用数据
 
 不保证两边同时写同一份文件：两个程序同时改会互相覆盖，最后保存的那个赢。
 迁移或共用时先复制一份数据目录，**不要同时打开 mygo 与 rust-launcher**。
-rust-launcher 自己的后续偏好（窗口位置、图标大小等）计划另存，不修改 mygo 的文件格式。
+rust-launcher 自己的偏好（窗口位置、主题、图标大小、布局、搜索范围）另存 `rust-launcher-state.json`，
+不修改 mygo 的文件格式；`icon` 指向的 `cached-icons`/`custom-icons` PNG 和 mygo 同形，能共用。

@@ -22,12 +22,30 @@ pub struct Target {
 
 /// 按条目算出启动目标；`Err` 里是给状态栏的一句话。
 pub fn plan(store: &Store, item: &AppItem) -> Result<Target, String> {
+    let dir = working_dir(store, &item.working_dir);
     if item.path.trim().is_empty() {
+        // 没有路径的文件夹条目：打开它的工作目录，和 mygo 的文件夹条目一致。
+        if !dir.is_empty() {
+            return Ok(Target {
+                file: dir,
+                args: String::new(),
+                dir: String::new(),
+                elevated: false,
+            });
+        }
         return Err(String::from("这一格还没有路径"));
+    }
+    if crate::store::is_shell_target(&item.path) {
+        // 网址、shell: URI 与 ::{CLSID} 命名空间原样交给 shell，不当文件路径拼接。
+        return Ok(Target {
+            file: item.path.clone(),
+            args: item.args.clone(),
+            dir,
+            elevated: false,
+        });
     }
     let file = store.resolve(&item.path).to_string_lossy().into_owned();
     let elevated = item.run_as_admin;
-    let dir = working_dir(store, &item.working_dir);
     if !is_shortcut(&file) {
         return Ok(Target {
             file,
@@ -41,11 +59,7 @@ pub fn plan(store: &Store, item: &AppItem) -> Result<Target, String> {
             file: shortcut.target,
             // 快捷方式自己的参数在前，条目补的参数在后。
             args: join_args(&shortcut.args, &item.args),
-            dir: if dir.is_empty() {
-                shortcut.dir
-            } else {
-                dir
-            },
+            dir: if dir.is_empty() { shortcut.dir } else { dir },
             elevated,
         }),
         Err(_) => Ok(Target {
@@ -61,6 +75,11 @@ pub fn plan(store: &Store, item: &AppItem) -> Result<Target, String> {
 pub fn start(store: &Store, item: &AppItem) -> Result<(), String> {
     let target = plan(store, item)?;
     platform::shell_execute(&target.file, &target.args, &target.dir, target.elevated)
+}
+
+/// 直接启动一条路径（文件夹面板里的子项）：路径已解析好。
+pub fn start_path(path: &str, args: &str, dir: &str) -> Result<(), String> {
+    platform::shell_execute(path, args, dir, false)
 }
 
 /// `.lnk` 是 Windows 的快捷方式；扩展名大小写不敏感。
@@ -127,7 +146,10 @@ mod tests {
         let target = plan(&store, &item).expect("能算出来");
         assert_eq!(target.file, "C:\\Windows\\notepad.exe");
         assert_eq!(target.args, "%WINDIR%\\win.ini", "参数原样交给 shell");
-        assert_eq!(target.dir, PathBuf::from("C:\\base").join("docs").to_string_lossy());
+        assert_eq!(
+            target.dir,
+            PathBuf::from("C:\\base").join("docs").to_string_lossy()
+        );
         assert!(!target.elevated);
     }
 
@@ -139,6 +161,37 @@ mod tests {
             ..AppItem::default()
         };
         assert!(plan(&store(), &item).expect("能算出来").elevated);
+    }
+
+    #[test]
+    fn urls_and_shell_namespaces_go_to_the_shell_as_written() {
+        let store = store();
+        for path in [
+            "https://example.com/a?b=1",
+            "shell:AppsFolder\\Some.App_123!App",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ] {
+            let item = AppItem {
+                path: String::from(path),
+                ..AppItem::default()
+            };
+            let target = plan(&store, &item).expect("能算出来");
+            assert_eq!(target.file, path, "shell 目标不按基准目录拼接");
+            assert!(!target.elevated);
+        }
+    }
+
+    #[test]
+    fn a_folder_item_without_path_opens_its_working_dir() {
+        let item = AppItem {
+            working_dir: String::from("docs"),
+            ..AppItem::default()
+        };
+        let target = plan(&store(), &item).expect("能算出来");
+        assert_eq!(
+            target.file,
+            PathBuf::from("C:\\base").join("docs").to_string_lossy()
+        );
     }
 
     #[test]

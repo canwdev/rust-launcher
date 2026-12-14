@@ -4,6 +4,14 @@
 
 ### 界面
 
+- **条目与 Shell（M6，P1）**：右键条目新增「打开所在文件夹」「系统右键菜单」「属性」「更新图标」和文件夹条目的「打开文件夹面板」；原生 Shell 菜单与属性页在后台线程弹出，不阻塞界面帧。空白格右键可「添加系统位置」（回收站、此电脑、控制面板、`shell:` 别名）。
+- **图标（M6）**：编辑条目可填/选择自定义图标（图片、`.ico` 或程序/库的资源序号），保存时收成 `mygo-launcher-data/custom-icons/` 的 PNG；「更新图标」/「更新全部图标」按 mygo 同序重新抽取写入 `cached-icons/`；`.url` 互联网快捷方式解析成网址并保留 `link` 取图；Shell 命名空间项走 shell 取图标。
+- **文件夹面板（M6）**：文件夹条目不再直接启动，而是展开右侧面板列出子项（后台读目录、异步图标），点子项直接启动，可打开资源管理器或刷新。
+- **页面整理（M7，P1）**：分页页签与卷轴节标题可以拖动排序，按住 Ctrl 拖动复制页面；页顺序立即保存。
+- **搜索增强（M7，P1）**：命中名字的文字加背景高亮；设置里可开关「搜索路径」「搜索参数」；结果计数只留在节标题；新增 2,000 项搜索基准（release 约 0.5 ms（464–473 µs））。
+- **设置补全（M7，P1）**：设置改成侧栏分类（外观 / 行为 / 数据 / 关于）；新增启动后最小化（`auto_hide`）、保存绝对路径（`absolute_paths`）与全部转绝对/相对、布局与图标大小记住（写入 `rust-launcher-state.json`）、当前全局快捷键显示；窗口位置/大小变化后去抖 700 ms 落盘。
+- **外观与可访问性（M8，部分）**：按用户要求不做 Mica/亚克力，保留纯色；细化深色主题的边框、选中格与搜索高亮对比度，选中格加主色细边框；格子与节标题加可聚焦透明交互层和读屏名称/描述；补高 DPI 几何与 IME 组合提交回归测试（搜索框、改名对话框）。
+- **明确不做**：运行时长与停止进程（`runtime_ms` 只原样保留）、Mica/亚克力、可选自绘顶栏。
 - **桌面集成（M4）**：只运行一个实例，再次启动会把已有窗口叫到前面；`Ctrl+Shift+Space` 全局快捷键
   唤出或收起窗口；托盘图标与菜单（打开/退出）；关闭窗口默认留在托盘，可在设置里关闭；记住窗口位置、
   大小与最大化并在下次启动恢复。
@@ -46,6 +54,9 @@
 
 ### 工程
 
+- P1 + 外观/可访问性：`platform/windows.rs` 新增 Shell 命名空间取图标（`SHParseDisplayName` + `SHGetFileInfoW`）、打包应用激活（`IApplicationActivationManager`）、「打开所在文件夹」「属性」「系统右键菜单」（`IContextMenu` 手写 vtable，独立线程弹原生菜单）；`icons.rs` 新增无依赖 PNG 编码器与 `custom-icons`/`cached-icons` 导出；`store.rs` 新增 `.url` 解析、`is_shell_target`、`convert_paths`、`add_location`；`prefs.rs` 新增 `icon_size`/`layout`/`search` 偏好。
+- 测试从 54 增至 81 个（42 界面行为 + 6 快照 + 5 图标 + 7 启动 + 13 数据 + 2 偏好 + 2 桌面 + 4 Windows 平台）；新增快照 `dark.png`、`settings.png`。
+- `cargo clippy --all-targets` 无警告；发布产物 `build\rust-launcher.exe` 为 6,112,768 字节。
 - 从零建立 Rust + CPUI 0.3 工程：单 crate；M1 删掉 `model.rs`，新增 `store.rs`（JSON 读写与原子保存）、
   `icons.rs`（LRU 缓存 + 后台线程）、`launch.rs`（启动计划）、`platform/`（Win32 集中处，非 Windows 留桩）。
 - 依赖新增 `serde` / `serde_json` 与仅 Windows 的 `windows-sys 0.61`；M4 接入 `cpui-desktop = "=0.3.0"`
