@@ -4,12 +4,14 @@
 
 面向 Windows 的桌面启动器，用 Rust 和 [CPUI](https://github.com/DEEIX-AI/cpui) 编写：窗口由 Rust
 直接绘制，CPU 光栅化，没有 WebView、HTML 或前端构建。把程序、文件和文件夹连同图标列在页面里，
-单击启动；界面提供两种布局——**分页**（顶部页签 + 单页网格）与**长卷**（所有页纵向连成一条，页签吸顶）。
+单击启动；界面提供两种布局——**分页**（顶部页签 + 单页网格）与**卷轴**（所有页纵向连成一条，页签吸顶）。
 
 `README.md` 面向用户，选型、计划、现状与交接见 [`docs/MVP.md`](docs/MVP.md)，界面规则见 [`docs/UI.md`](docs/UI.md)，数据规则见 [`docs/DATA.md`](docs/DATA.md)。
 
-当前是 M1：两种布局与几何已跑通；真实数据（mygo 同构 JSON）、后台图标抽取、启动（含提权与 `.lnk`）
-代码已落地并通过无头测试；真窗口验收（首帧、常驻内存、图标抽取、启动与 UAC、拖放、IME）还没做。
+当前是 M3：M1 的真实数据、后台图标抽取、启动已做真窗口/平台测试；M2 的拖入、空白格投放、拖动换位、
+右键增删改、页面管理与自动落盘代码完成并通过无头测试；M3 搜索已改为顶栏常驻输入框并直接复用卷轴
+布局展示结果（不另做浮层），`PgUp/PgDn` 与 `Tab` 待补。资源管理器真实 OLE 拖放、UAC 弹窗与共用
+数据文件待手工验收；桌面集成（M4）、主题（M5）未开始。
 
 ## 语言
 
@@ -50,23 +52,25 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 ## 布局
 
 - 分页：顶栏 50 + 页签行 40 + 网格；页签是按钮，选中项用 `primary()`。
-- 长卷：顶栏 50 + 每节「页签 38 + 网格」纵向排列，节间距 10，页签吸顶。
+- 卷轴：顶栏 50 + 每节「页签 38 + 网格」纵向排列，节间距 10，页签吸顶；顶栏常驻搜索框，输入即按卷轴布局过滤展示。
 - 吸顶公式、绘制顺序、当前页回写、"只声明可见节" 见 `docs/UI.md`；数字只在 `grid.rs` 定义一次。
 
 ## 数据
 
 读写与 mygo 同构的 `go-launcher-data.json`（`version` / `apps` / `categories` / `settings`，
-`slots` 里的 `null` 是空白格），规则与兼容策略见 [`docs/DATA.md`](docs/DATA.md)。
+`slots` 里的 `null` 是空白格），新页面统一叫「新页面」不带序号；规则与兼容策略见 [`docs/DATA.md`](docs/DATA.md)。
 数据目录是 `<基准>/mygo-launcher-data/`，基准取 `RUST_LAUNCHER_DATA_HOME` → exe 目录 → 当前目录。
 坏文件先改名成 `.corrupt-<时间戳>` 留底再以默认数据启动；保存先写 `.tmp` 再 `rename`。
-界面上任何"新建/删除"都改内存里的 `store`，由 store 统一落盘，不各自写文件。
-`--demo` 用内置演示数据（5 节 116 项、无路径），不读数据文件；写侧（`save` / `stored`）等 M2 接界面。
+界面上任何"新建/删除"都改内存里的 `store`，由 store 统一落盘（`Launcher::persist`；`--demo` 与测试默认
+不落盘），不各自写文件；动作先收集到 `Action`，布局后统一应用。
+`--demo` 用内置演示数据（5 节 116 项、无路径），不读数据文件。
 
 ## 测试
 
 - 行为测试用 `cpui-test` 的 `Harness`：不开窗口，按角色/文字找控件，也能 `click_at`、`scroll_at`、`key`。
-- 28 个用例：9 个界面行为 + 4 张快照 + 3 个图标缓存 + 5 个启动计划 + 7 个数据读写。
-  **吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。
+- 45 个用例：21 个界面行为 + 4 张快照 + 3 个图标缓存 + 5 个启动计划 + 10 个数据读写 + 2 个 Windows 平台
+  （真抽 `shell32.dll` 图标、真 `ShellExecuteExW` 启动）。**吸顶、命中、跳转三者是一组**，改其中任何
+  一个都要重跑。搜索是卷轴视图的过滤层，改 `view_cells` / `frame_sections` 也要重跑命中与右键测试。
 - 快照按系统各存一份（`tests/snapshots/windows/`）：`scroll`、`scroll-sticky`、`paged`、`blank-slots`；
   只比像素，不比抗锯齿差异，换系统要重录。
 - 改界面后先看 `.new.png` / `.diff.png` 再重录（`CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots`）；
@@ -80,7 +84,7 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 ## Git
 
 - 不自动提交、不自动推送，改完停下汇报；用户明确要求时才 `git commit`。
-- 提交信息用中文概述 + 一句影响面，例如 `长卷布局：页签吸顶与跳节`。
+- 提交信息用中文概述 + 一句影响面，例如 `卷轴布局：页签吸顶与跳节`。
 
 ## 目录结构
 

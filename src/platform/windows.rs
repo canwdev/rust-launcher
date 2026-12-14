@@ -8,8 +8,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
-    GetObjectW, HDC, HBITMAP, ReleaseDC,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
+    GetObjectW, HBITMAP, HDC, ReleaseDC,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -220,7 +220,10 @@ fn read_shortcut(path: &str) -> Result<Shortcut, String> {
     let mut persist: *mut c_void = null_mut();
     let hr = unsafe { (link.vtbl().query_interface)(raw, &IID_IPERSIST_FILE, &mut persist) };
     if hr < 0 || persist.is_null() {
-        return Err(format!("快捷方式不支持 IPersistFile（0x{:08x}）", hr as u32));
+        return Err(format!(
+            "快捷方式不支持 IPersistFile（0x{:08x}）",
+            hr as u32
+        ));
     }
     let persist = PersistFile(persist.cast());
     let file = wide(path);
@@ -232,15 +235,8 @@ fn read_shortcut(path: &str) -> Result<Shortcut, String> {
     unsafe { (link.vtbl().resolve)(raw, null_mut::<c_void>() as HWND, SLR_NO_UI) };
 
     let mut buf = [0u16; LINK_BUF];
-    let target = unsafe {
-        (link.vtbl().get_path)(
-            raw,
-            buf.as_mut_ptr(),
-            LINK_BUF as u32,
-            null_mut(),
-            0,
-        )
-    };
+    let target =
+        unsafe { (link.vtbl().get_path)(raw, buf.as_mut_ptr(), LINK_BUF as u32, null_mut(), 0) };
     let target = if target < 0 {
         String::new()
     } else {
@@ -444,5 +440,39 @@ impl Drop for PersistFile {
                 unsafe { std::mem::transmute(release) };
             unsafe { release(self.0) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system_exe(name: &str) -> Option<String> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| String::from("C:\\Windows"));
+        let path = format!("{root}\\System32\\{name}");
+        std::path::Path::new(&path).exists().then_some(path)
+    }
+
+    #[test]
+    fn extracts_a_real_system_icon() {
+        init_worker_thread();
+        let Some(dll) = system_exe("shell32.dll") else {
+            return;
+        };
+        let (w, h, rgba) = icon_rgba(&dll, 64, 0).expect("shell32.dll 能抽出图标");
+        assert!(w > 0 && h > 0, "{w}x{h}");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(
+            rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0),
+            "抽出来的图标有可见像素"
+        );
+    }
+
+    #[test]
+    fn launches_a_harmless_process() {
+        let Some(cmd) = system_exe("cmd.exe") else {
+            return;
+        };
+        shell_execute(&cmd, "/c exit 0", "", false).expect("ShellExecuteExW 能启动");
     }
 }

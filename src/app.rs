@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use cpui::{Align, App, Bitmap, Color, Key, Rect, Shortcut, Style, Ui};
+use cpui::{
+    Align, App, Bitmap, Color, FileDialog, IconName, Key, Rect, Response, Shortcut, Style, Ui,
+};
 
 use crate::grid::{
     CELL_GAP, Grid, IconSize, Metrics, PAD_BOTTOM, PAD_TOP, SECTION_GAP, SECTION_HEAD_H, TABS_H,
@@ -12,10 +14,15 @@ use crate::grid::{
 };
 use crate::icons::Icons;
 use crate::launch;
-use crate::store::{self, AppItem, Category, Store};
+use crate::store::{self, AppItem, Store};
+
+const DIALOG_EDIT: &str = "item-edit";
+const DIALOG_RENAME: &str = "rename";
+const DIALOG_CONFIRM: &str = "confirm-remove";
+const DIALOG_ADD_FILES: &str = "add-files";
 
 /// 分页：顶部页签 + 单页网格。
-/// 长卷：所有页纵向连成一条，页签吸顶，内容仍是网格。
+/// 卷轴：所有页纵向连成一条，页签吸顶，内容仍是网格。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
     Paged,
@@ -29,13 +36,6 @@ impl ViewMode {
             ViewMode::Scroll => ViewMode::Paged,
         }
     }
-
-    fn name(self) -> &'static str {
-        match self {
-            ViewMode::Paged => "分页",
-            ViewMode::Scroll => "长卷",
-        }
-    }
 }
 
 /// 一格：哪一节、第几个槽位。空白槽也算槽位，所以不带 `Option`。
@@ -45,11 +45,113 @@ pub struct CellRef {
     pub slot: usize,
 }
 
-/// 长卷布局里一节的几何，坐标以滚动内容为基准。
+/// 卷轴布局里一节的几何，坐标以滚动内容为基准。
 #[derive(Clone, Copy)]
 struct Frame {
     top: f32,
     height: f32,
+}
+
+/// 拖动中的一格：值要 `'static`，所以只带坐标，不带引用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragCell {
+    section: usize,
+    slot: usize,
+}
+
+/// 松手时会落在目标格的哪一边。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DragMark {
+    cell: CellRef,
+    after: bool,
+}
+
+/// 界面这一帧要做的事：先收集，布局结束后统一改 `store`，不在画格子的循环里改集合。
+#[derive(Debug)]
+enum Action {
+    Activate(CellRef),
+    Launch(CellRef),
+    DropCell {
+        from: DragCell,
+        to: CellRef,
+        after: bool,
+    },
+    PickFiles,
+    NewCategory,
+    DuplicateCategory {
+        index: usize,
+    },
+    RenameCategory {
+        index: usize,
+        name: String,
+    },
+    RequestDeleteCategory {
+        index: usize,
+        name: String,
+    },
+    OpenEdit {
+        guid: String,
+    },
+    OpenCreate {
+        section: usize,
+        slot: Option<usize>,
+    },
+    RenameItem {
+        guid: String,
+        name: String,
+    },
+    DuplicateItem {
+        cell: CellRef,
+    },
+    InsertBlank {
+        cell: CellRef,
+    },
+    DeleteBlank {
+        cell: CellRef,
+    },
+    RequestDeleteItem {
+        guid: String,
+        name: String,
+    },
+}
+
+/// 「新建 / 编辑条目」对话框的草稿；打开多久，就留多久。
+#[derive(Clone, Debug)]
+struct EditState {
+    target: EditTarget,
+    name: String,
+    path: String,
+    args: String,
+    working_dir: String,
+    run_as_admin: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum EditTarget {
+    New { section: usize, slot: Option<usize> },
+    Edit { guid: String },
+}
+
+/// 改名对话框的草稿。
+#[derive(Clone, Debug)]
+struct RenameState {
+    target: RenameTarget,
+    name: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum RenameTarget {
+    Item { guid: String },
+    Category { index: usize },
+}
+
+/// 删除前的确认。
+#[derive(Clone, Debug)]
+enum Confirm {
+    Item { guid: String, name: String },
+    Category { index: usize, name: String },
 }
 
 pub struct Launcher {
@@ -67,7 +169,7 @@ pub struct Launcher {
     sel: Option<CellRef>,
     hover: Option<CellRef>,
     grid: Grid,
-    /// 本帧长卷布局的滚动偏移。
+    /// 本帧卷轴布局的滚动偏移。
     offset: f32,
     /// 本帧分页布局的滚动偏移。
     paged_offset: f32,
@@ -75,6 +177,26 @@ pub struct Launcher {
     pending_scroll: Option<usize>,
     content_top: f32,
     win: (f32, f32),
+    /// 顶栏搜索词；非空时直接按卷轴布局展示匹配结果。
+    query: String,
+    /// 搜索词刚改过，下一帧把滚动区拉回顶部。
+    scroll_top: bool,
+    /// `frames` 每一节对应的 store 页面下标（搜索时会跳过没有命中的页面）。
+    frame_sections: Vec<usize>,
+    /// 每一节实际显示的格子（正常布局含空白格；搜索时只有命中的格子），顺序即网格顺序。
+    view_cells: Vec<Vec<CellRef>>,
+    /// 真实数据才落盘；演示数据与测试默认只改内存。
+    persist: bool,
+    /// 资源管理器拖文件进来时，指针压着的那一格。
+    file_over: Option<CellRef>,
+    /// 界面内拖动时，松手会落到的目标格与左右边。
+    drag_mark: Option<DragMark>,
+    /// 打开着的条目对话框。
+    edit: Option<EditState>,
+    /// 打开着的改名对话框。
+    rename: Option<RenameState>,
+    /// 等着确认的删除。
+    confirm: Option<Confirm>,
     pub status: String,
 }
 
@@ -92,6 +214,7 @@ impl Launcher {
             launcher.status = note;
         }
         launcher.prefetch = true;
+        launcher.persist = true;
         launcher
     }
 
@@ -113,33 +236,140 @@ impl Launcher {
             pending_scroll: None,
             content_top: TOP_BAR_H + TABS_H,
             win: (900.0, 640.0),
-            status: String::from("单击选中，再点一次或回车启动；Ctrl+L 换布局"),
+            query: String::new(),
+            scroll_top: false,
+            frame_sections: Vec::new(),
+            view_cells: Vec::new(),
+            persist: false,
+            file_over: None,
+            drag_mark: None,
+            edit: None,
+            rename: None,
+            confirm: None,
+            status: String::new(),
         }
     }
 
-    fn toggle(&mut self) {
-        self.mode = self.mode.other();
-        self.content_top = match self.mode {
-            ViewMode::Paged => TOP_BAR_H + TABS_H,
-            ViewMode::Scroll => TOP_BAR_H,
+    /// 改完数据后写盘；写不进去也只在状态栏说一句，界面照常跑。
+    fn persist_status(&mut self, status: String) {
+        let status = if self.persist {
+            match self.store.save() {
+                Ok(_) => status,
+                Err(reason) => format!("{status}；保存失败：{reason}"),
+            }
+        } else {
+            status
         };
-        if self.mode == ViewMode::Scroll {
+        self.status = status;
+    }
+
+    /// 结构变了以后把选中与当前页收回到有效范围。
+    fn fix_selection(&mut self) {
+        if self.store.categories.is_empty() {
+            self.section = 0;
+            self.sel = None;
+            return;
+        }
+        self.section = self.section.min(self.store.categories.len() - 1);
+        if let Some(cell) = self.sel
+            && (cell.section >= self.store.categories.len()
+                || cell.slot >= self.store.slots_len(cell.section))
+        {
+            self.sel = None;
+        }
+    }
+
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// 搜索时也画卷轴；平时看所选布局。
+    fn effective_scroll(&self) -> bool {
+        self.searching() || self.mode == ViewMode::Scroll
+    }
+
+    fn update_content_top(&mut self) {
+        self.content_top = if self.effective_scroll() {
+            TOP_BAR_H
+        } else {
+            TOP_BAR_H + TABS_H
+        };
+    }
+
+    fn toggle(&mut self) {
+        let old = self.mode;
+        self.mode = self.mode.other();
+        self.on_mode_changed(old);
+    }
+
+    fn on_mode_changed(&mut self, old: ViewMode) {
+        self.update_content_top();
+        if self.mode == ViewMode::Scroll && old != ViewMode::Scroll {
             self.pending_scroll = Some(self.section);
         }
-        self.status = format!("切到{}布局", self.mode.name());
+    }
+
+    fn on_query_changed(&mut self) {
+        self.sel = None;
+        self.hover = None;
+        self.drag_mark = None;
+        self.file_over = None;
+        self.offset = 0.0;
+        self.paged_offset = 0.0;
+        self.scroll_top = true;
+        self.pending_scroll = None;
+        self.update_content_top();
     }
 
     fn goto(&mut self, index: usize) {
         let last = self.store.categories.len().saturating_sub(1);
         let index = index.min(last);
         self.section = index;
-        match self.mode {
-            ViewMode::Paged => {}
-            ViewMode::Scroll => self.pending_scroll = Some(index),
+        if self.effective_scroll() {
+            self.pending_scroll = Some(index);
         }
     }
 
+    fn search_terms(&self) -> Vec<String> {
+        self.query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    fn all_cells(&self, section: usize) -> Vec<CellRef> {
+        (0..self.store.slots_len(section))
+            .map(|slot| CellRef { section, slot })
+            .collect()
+    }
+
+    fn matching_cells(&self, section: usize, terms: &[String]) -> Vec<CellRef> {
+        let Some(category) = self.store.categories.get(section) else {
+            return Vec::new();
+        };
+        let mut cells = Vec::new();
+        for (slot, entry) in category.slots.iter().enumerate() {
+            let Some(guid) = entry.as_deref() else {
+                continue;
+            };
+            let Some(item) = self.store.item(guid) else {
+                continue;
+            };
+            let hit = terms
+                .iter()
+                .all(|term| contains_query(&item.name, term) || contains_query(&item.path, term));
+            if hit {
+                cells.push(CellRef { section, slot });
+            }
+        }
+        cells
+    }
+
     fn move_sel(&mut self, dx: isize, dy: isize) {
+        if self.searching() {
+            self.move_sel_search(dx, dy);
+            return;
+        }
         let slots = self.store.slots_len(self.section);
         if slots == 0 {
             return;
@@ -160,11 +390,91 @@ impl Launcher {
         }
     }
 
+    /// 搜索结果按节排列；方向键先在节内走，越过上下边界跳到相邻命中节的同一列。
+    fn move_sel_search(&mut self, dx: isize, dy: isize) {
+        if self.view_cells.iter().all(Vec::is_empty) {
+            return;
+        }
+        let cols = self.grid.cols.max(1) as isize;
+        let current = self.sel.and_then(|sel| {
+            self.frame_sections
+                .iter()
+                .enumerate()
+                .find_map(|(display, &section)| {
+                    if section != sel.section {
+                        return None;
+                    }
+                    let cells = self.view_cells.get(display)?;
+                    cells
+                        .iter()
+                        .position(|cell| *cell == sel)
+                        .map(|index| (display, index))
+                })
+        });
+        let Some((display, index)) = current else {
+            if let Some(cell) = self.view_cells.iter().flatten().next().copied() {
+                self.section = cell.section;
+                self.select(cell);
+            }
+            return;
+        };
+        let (len, target_within, next_display) = {
+            let cells = &self.view_cells[display];
+            let len = cells.len();
+            let rows = len.div_ceil(cols.max(1) as usize) as isize;
+            let row = index as isize / cols + dy;
+            let col = (index as isize % cols + dx).clamp(0, cols - 1);
+            if row >= 0 && row < rows {
+                let target = (row * cols + col) as usize;
+                let target = if target < len { Some(target) } else { None };
+                (len, target, None)
+            } else {
+                let next = if row < 0 {
+                    (0..display).rev().find(|&d| {
+                        self.view_cells
+                            .get(d)
+                            .is_some_and(|cells| !cells.is_empty())
+                    })
+                } else {
+                    ((display + 1)..self.view_cells.len()).find(|&d| {
+                        self.view_cells
+                            .get(d)
+                            .is_some_and(|cells| !cells.is_empty())
+                    })
+                };
+                (len, None, next)
+            }
+        };
+        let _ = len;
+        if let Some(target) = target_within {
+            let cell = self.view_cells[display][target];
+            self.section = cell.section;
+            self.select(cell);
+            return;
+        }
+        let Some(next) = next_display else {
+            return;
+        };
+        let Some(other) = self.view_cells.get(next) else {
+            return;
+        };
+        if other.is_empty() {
+            return;
+        }
+        let rows = other.len().div_ceil(cols.max(1) as usize) as isize;
+        let row = if dy < 0 { rows - 1 } else { 0 };
+        let col = (index as isize % cols + dx).clamp(0, cols - 1);
+        let target = (row * cols + col).clamp(0, other.len() as isize - 1) as usize;
+        let cell = other[target];
+        self.section = cell.section;
+        self.select(cell);
+    }
+
     /// 选中一格；空白格也选得上（M2 往里投放就靠它）。
     fn select(&mut self, cell: CellRef) {
         self.sel = Some(cell);
         self.status = match self.item_at(cell) {
-            Some(item) => format!("已选 {}（再点一次或回车启动）", item.name),
+            Some(item) => format!("已选 {}", item.name),
             None => String::from("这一格是空的"),
         };
     }
@@ -201,48 +511,83 @@ impl Launcher {
         self.icons.get(&source)
     }
 
-    /// 指针落在哪一格；长卷布局里先让吸顶页签吃掉命中。
+    /// 指针落在哪一格；卷轴布局里吸顶页签先吃掉命中。
     fn hit(&self, x: f32, y: f32) -> Option<CellRef> {
         if y < self.content_top {
             return None;
         }
-        match self.mode {
-            ViewMode::Paged => {
-                let local_y = y - self.content_top + self.paged_offset;
-                self.grid
-                    .slot_at(x, local_y, self.store.slots_len(self.section))
-                    .map(|slot| CellRef {
-                        section: self.section,
-                        slot,
-                    })
+        if self.effective_scroll() {
+            if self.header_at(x, y).is_some() {
+                return None;
             }
-            ViewMode::Scroll => {
-                for (section, frame) in self.frames.iter().enumerate() {
-                    let top = self.content_top + frame.top - self.offset;
-                    let bottom = top + frame.height;
-                    if y < top || y >= bottom {
-                        continue;
-                    }
-                    let grid_top = top + SECTION_HEAD_H;
-                    if y < grid_top {
-                        return None;
-                    }
-                    return self
-                        .grid
-                        .slot_at(x, y - grid_top, self.store.slots_len(section))
-                        .map(|slot| CellRef { section, slot });
+            for (display, frame) in self.frames.iter().enumerate() {
+                let top = self.content_top + frame.top - self.offset;
+                let bottom = top + frame.height;
+                if y < top || y >= bottom {
+                    continue;
                 }
-                None
+                let grid_top = top + SECTION_HEAD_H;
+                if y < grid_top {
+                    return None;
+                }
+                let cells = self.view_cells.get(display)?;
+                let index = self.grid.slot_at(x, y - grid_top, cells.len())?;
+                return cells.get(index).copied();
             }
+            None
+        } else {
+            let cells = self.view_cells.first()?;
+            let local_y = y - self.content_top + self.paged_offset;
+            let index = self.grid.slot_at(x, local_y, cells.len())?;
+            cells.get(index).copied()
         }
     }
 
-    /// 指针落在哪一节吸顶页签上。
+    /// 某一格在窗口里的矩形；布局没算过时返回 `None`。
+    fn cell_window_rect(&self, cell: CellRef) -> Option<Rect> {
+        if self.effective_scroll() {
+            let display = self
+                .frame_sections
+                .iter()
+                .position(|&section| section == cell.section)?;
+            let cells = self.view_cells.get(display)?;
+            let slot = cells.iter().position(|c| *c == cell)?;
+            let frame = self.frames.get(display)?;
+            let local = self.grid.cell_rect(slot, 0.0);
+            let grid_top = self.content_top + frame.top - self.offset + SECTION_HEAD_H;
+            Some(Rect::new(local.x, grid_top + local.y, local.w, local.h))
+        } else {
+            let cells = self.view_cells.first()?;
+            let slot = cells.iter().position(|c| *c == cell)?;
+            let local = self.grid.cell_rect(slot, 0.0);
+            Some(Rect::new(
+                local.x,
+                self.content_top + local.y - self.paged_offset,
+                local.w,
+                local.h,
+            ))
+        }
+    }
+
+    /// 卷轴里指针 `y` 落在哪一节（含页签）；不在任何一节里时用当前节。
+    fn section_at_y(&self, y: f32) -> usize {
+        if self.effective_scroll() {
+            for (display, frame) in self.frames.iter().enumerate() {
+                let top = self.content_top + frame.top - self.offset;
+                if y >= top && y < top + frame.height {
+                    return self.frame_sections.get(display).copied().unwrap_or(display);
+                }
+            }
+        }
+        self.section
+    }
+
+    /// 指针落在哪一节吸顶页签上（返回该节对应的页面下标）。
     fn header_at(&self, x: f32, y: f32) -> Option<usize> {
-        if self.mode != ViewMode::Scroll || y < self.content_top {
+        if !self.effective_scroll() || y < self.content_top {
             return None;
         }
-        for (section, frame) in self.frames.iter().enumerate() {
+        for (display, frame) in self.frames.iter().enumerate() {
             let top = self.content_top + frame.top - self.offset;
             let bottom = top + frame.height;
             if bottom <= self.content_top || top >= self.win.1 {
@@ -250,14 +595,122 @@ impl Launcher {
             }
             let stick = sticky_y(top, bottom, self.content_top);
             if y >= stick && y <= stick + SECTION_HEAD_H && x >= 0.0 {
-                return Some(section);
+                return Some(self.frame_sections.get(display).copied().unwrap_or(display));
             }
         }
         None
     }
 
+    /// 指针、悬停、拖放目标都从同一份几何来，状态只写一遍。
     fn update_hover(&mut self, ui: &Ui) {
-        self.hover = ui.input().pointer.and_then(|(x, y)| self.hit(x, y));
+        let pointer = ui.input().pointer;
+        self.hover = pointer.and_then(|(x, y)| self.hit(x, y));
+        self.file_over = if ui.files_hovering() {
+            pointer.and_then(|(x, y)| self.hit(x, y))
+        } else {
+            None
+        };
+        self.drag_mark = if ui.is_dragging() {
+            pointer.and_then(|(x, y)| {
+                let cell = self.hit(x, y)?;
+                let rect = self.cell_window_rect(cell)?;
+                Some(DragMark {
+                    cell,
+                    after: x > rect.x + rect.w / 2.0,
+                })
+            })
+        } else {
+            None
+        };
+    }
+
+    /// 资源管理器拖进来的文件：落在空白格就填那一格，落在已占用格按左右半边插入，
+    /// 落在别处就追加到指针所在的节末尾。
+    fn add_dropped_files(&mut self, files: Vec<PathBuf>, pointer: Option<(f32, f32)>) {
+        if files.is_empty() {
+            return;
+        }
+        let target = pointer.and_then(|(x, y)| self.hit(x, y));
+        let mut added = 0usize;
+        let mut first_cell = None;
+
+        if let Some(cell) = target
+            && self.store.at(cell.section, cell.slot).is_none()
+            && self
+                .store
+                .fill_blank(cell.section, cell.slot, &files[0])
+                .is_some()
+        {
+            added += 1;
+            first_cell = Some(cell);
+            if files.len() > 1 {
+                let rest = self
+                    .store
+                    .add_paths_at(cell.section, cell.slot + 1, &files[1..]);
+                added += rest.len();
+            }
+        }
+        if added == 0 {
+            let (section, at) = match target {
+                Some(cell) => {
+                    let after = pointer
+                        .zip(self.cell_window_rect(cell))
+                        .is_some_and(|((x, _), rect)| x > rect.x + rect.w / 2.0);
+                    (cell.section, cell.slot + usize::from(after))
+                }
+                None => {
+                    let section = pointer.map_or(self.section, |(_, y)| self.section_at_y(y));
+                    (section, self.store.slots_len(section))
+                }
+            };
+            let added_guids = self.store.add_paths_at(section, at, &files);
+            added = added_guids.len();
+            if added > 0 {
+                first_cell = Some(CellRef { section, slot: at });
+            }
+        }
+        if added == 0 {
+            self.status = String::from("没有可添加的文件");
+            return;
+        }
+        self.fix_selection();
+        if let Some(cell) = first_cell {
+            self.sel = Some(cell);
+        }
+        self.persist_status(format!("已添加 {added} 项"));
+    }
+
+    fn add_files_at_current(&mut self, paths: Vec<PathBuf>) {
+        let section = self
+            .section
+            .min(self.store.categories.len().saturating_sub(1));
+        let at = self.store.slots_len(section);
+        let added = self.store.add_paths_at(section, at, &paths);
+        if added.is_empty() {
+            self.status = String::from("没有可添加的文件");
+            return;
+        }
+        self.sel = Some(CellRef { section, slot: at });
+        self.persist_status(format!("已添加 {} 项", added.len()));
+    }
+}
+
+/// 搜索匹配：大小写不敏感的包含；ASCII 走逐字节比较，非 ASCII 退回小写后再找。
+fn contains_query(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let bytes = text.as_bytes();
+        let len = needle.len();
+        if bytes.len() < len {
+            return false;
+        }
+        bytes
+            .windows(len)
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        text.to_lowercase().contains(needle)
     }
 }
 
@@ -282,25 +735,487 @@ impl App for Launcher {
         }
         self.icons.drain();
 
+        // 文件对话框与资源管理器拖入的文件都在第一遍输入里到：先收下，再画新数据。
+        let picked = ui
+            .file_dialog_result(DIALOG_ADD_FILES)
+            .map(<[PathBuf]>::to_vec);
+        if let Some(paths) = picked {
+            self.add_files_at_current(paths);
+        }
+        let dropped = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            let pointer = ui.input().pointer;
+            self.add_dropped_files(dropped, pointer);
+        }
+
+        self.fix_selection();
         self.win = ui.window_size();
-        self.content_top = match self.mode {
-            ViewMode::Paged => TOP_BAR_H + TABS_H,
-            ViewMode::Scroll => TOP_BAR_H,
-        };
+        self.update_content_top();
         let c = colors(ui);
         self.update_hover(ui);
 
+        let mut actions = Vec::new();
+        let mut search_response = None;
         ui.column().fill().children(|ui| {
-            top_bar(self, ui, &c);
+            search_response = Some(top_bar(self, ui, &c, &mut actions));
             hairline(ui, &c, TOP_BAR_H - 1.0);
-            match self.mode {
-                ViewMode::Paged => paged(self, ui, &c),
-                ViewMode::Scroll => scroll_view(self, ui, &c),
+            if self.effective_scroll() {
+                scroll_view(self, ui, &c, &mut actions);
+            } else {
+                paged(self, ui, &c, &mut actions);
             }
         });
 
-        keys(self, ui);
+        dialogs(self, ui);
+        keys(self, ui, search_response.as_ref());
+        self.apply_actions(ui, actions);
+
+        // 拖动时跟着指针的小标签：只在窗口内拖动时显示。
+        let drag_payload = ui.drag_payload::<DragCell>().copied();
+        if let Some(drag) = drag_payload {
+            let label = self
+                .store
+                .at(drag.section, drag.slot)
+                .map_or_else(|| String::from("空白格"), |item| item.name.clone());
+            ui.drag_preview(|ui| {
+                ui.text(label.as_str()).text_size(12.0);
+            });
+        }
     }
+}
+
+impl Launcher {
+    fn drop_cell(&mut self, from: DragCell, to: CellRef, after: bool) {
+        if from.section == to.section {
+            let raw_at = to.slot + usize::from(after);
+            let target = if from.slot < raw_at {
+                raw_at - 1
+            } else {
+                raw_at
+            };
+            let len = self.store.slots_len(to.section);
+            if len == 0 {
+                return;
+            }
+            let target = target.min(len - 1);
+            if self.store.move_slot(to.section, from.slot, target) {
+                self.sel = Some(CellRef {
+                    section: to.section,
+                    slot: target,
+                });
+                self.persist_status(String::from("已移动条目"));
+            }
+        } else {
+            let at = to.slot + usize::from(after);
+            let dest_name = self
+                .store
+                .categories
+                .get(to.section)
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            if self
+                .store
+                .move_slot_to(from.section, from.slot, to.section, at)
+            {
+                let slot = at.min(self.store.slots_len(to.section).saturating_sub(1));
+                self.sel = Some(CellRef {
+                    section: to.section,
+                    slot,
+                });
+                self.fix_selection();
+                self.persist_status(format!("已移到「{dest_name}」"));
+            }
+        }
+    }
+
+    fn apply_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Activate(cell) => activate(self, cell),
+                Action::Launch(cell) => {
+                    self.select(cell);
+                    self.launch();
+                }
+                Action::DropCell { from, to, after } => self.drop_cell(from, to, after),
+                Action::PickFiles => {
+                    ui.show_file_dialog(
+                        DIALOG_ADD_FILES,
+                        FileDialog::open_files().title("添加文件"),
+                    );
+                }
+                Action::NewCategory => {
+                    let name = String::from("新页面");
+                    let index = self.store.add_category(&name);
+                    self.goto(index);
+                    self.persist_status(format!("已新建页面「{name}」"));
+                }
+                Action::DuplicateCategory { index } => {
+                    if let Some(new_index) = self.store.duplicate_category(index) {
+                        let name = self.store.categories[new_index].name.clone();
+                        self.goto(new_index);
+                        self.persist_status(format!("已复制页面「{name}」"));
+                    }
+                }
+                Action::RenameCategory { index, name } => {
+                    self.rename = Some(RenameState {
+                        target: RenameTarget::Category { index },
+                        name,
+                        error: None,
+                    });
+                    ui.open_dialog(DIALOG_RENAME);
+                }
+                Action::RequestDeleteCategory { index, name } => {
+                    let empty = self
+                        .store
+                        .categories
+                        .get(index)
+                        .is_some_and(|c| c.slots.iter().all(Option::is_none));
+                    if empty {
+                        if self.store.remove_category(index) {
+                            self.fix_selection();
+                            self.persist_status(format!("已删除页面「{name}」"));
+                        }
+                    } else {
+                        self.confirm = Some(Confirm::Category { index, name });
+                        ui.open_dialog(DIALOG_CONFIRM);
+                    }
+                }
+                Action::OpenEdit { guid } => {
+                    if let Some(item) = self.store.item(&guid) {
+                        self.edit = Some(EditState {
+                            target: EditTarget::Edit { guid: guid.clone() },
+                            name: item.name.clone(),
+                            path: item.path.clone(),
+                            args: item.args.clone(),
+                            working_dir: item.working_dir.clone(),
+                            run_as_admin: item.run_as_admin,
+                            error: None,
+                        });
+                        ui.open_dialog(DIALOG_EDIT);
+                    }
+                }
+                Action::OpenCreate { section, slot } => {
+                    self.edit = Some(EditState {
+                        target: EditTarget::New { section, slot },
+                        name: String::new(),
+                        path: String::new(),
+                        args: String::new(),
+                        working_dir: String::new(),
+                        run_as_admin: false,
+                        error: None,
+                    });
+                    ui.open_dialog(DIALOG_EDIT);
+                }
+                Action::RenameItem { guid, name } => {
+                    self.rename = Some(RenameState {
+                        target: RenameTarget::Item { guid },
+                        name,
+                        error: None,
+                    });
+                    ui.open_dialog(DIALOG_RENAME);
+                }
+                Action::DuplicateItem { cell } => {
+                    if self.store.duplicate_item(cell.section, cell.slot).is_some() {
+                        self.sel = Some(CellRef {
+                            section: cell.section,
+                            slot: cell.slot + 1,
+                        });
+                        self.fix_selection();
+                        self.persist_status(String::from("已复制条目"));
+                    }
+                }
+                Action::InsertBlank { cell } => {
+                    if self.store.insert_blank(cell.section, cell.slot) {
+                        self.sel = Some(cell);
+                        self.persist_status(String::from("已插入空白格"));
+                    }
+                }
+                Action::DeleteBlank { cell } => {
+                    if self.store.delete_blank(cell.section, cell.slot) {
+                        self.fix_selection();
+                        self.persist_status(String::from("已删除空白格"));
+                    }
+                }
+                Action::RequestDeleteItem { guid, name } => {
+                    self.confirm = Some(Confirm::Item { guid, name });
+                    ui.open_dialog(DIALOG_CONFIRM);
+                }
+            }
+        }
+    }
+}
+
+/// 对话框：打开状态由 CPUI 按键保存，草稿与目标留在 `Launcher` 上。
+fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
+    let mut close_edit = false;
+    let mut save_edit = false;
+    let mut edit_outcome = None;
+    if let Some(edit) = app.edit.as_mut() {
+        let title = match edit.target {
+            EditTarget::New { .. } => "添加条目",
+            EditTarget::Edit { .. } => "编辑条目",
+        };
+        edit_outcome = ui.dialog(DIALOG_EDIT).title(title).children(|ui| {
+            let mut cancel = false;
+            let mut save = false;
+            let mut error = edit.error.clone();
+            ui.field("名称").children(|ui| {
+                ui.text_input(&mut edit.name)
+                    .placeholder("留空则用文件名")
+                    .autofocus();
+            });
+            ui.field("路径")
+                .required()
+                .when_some(error.take(), |f, e| f.error(e))
+                .children(|ui| {
+                    ui.text_input(&mut edit.path)
+                        .placeholder("程序、文件或文件夹");
+                });
+            ui.field("参数").children(|ui| {
+                ui.text_input(&mut edit.args).placeholder("原样交给 shell");
+            });
+            ui.field("工作目录").children(|ui| {
+                ui.text_input(&mut edit.working_dir)
+                    .placeholder("留空则不指定");
+            });
+            ui.checkbox(&mut edit.run_as_admin, "以管理员身份运行");
+            ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("保存").primary().clicked() {
+                    save = true;
+                }
+            });
+            (cancel, save)
+        });
+    }
+    if let Some((cancel, save)) = edit_outcome {
+        if cancel {
+            close_edit = true;
+            app.edit = None;
+        } else if save {
+            save_edit = true;
+        }
+    }
+    if save_edit && finish_edit(app) {
+        close_edit = true;
+    }
+    if close_edit {
+        ui.close_dialog(DIALOG_EDIT);
+    }
+    if app.edit.is_some() && ui.dialog_dismissed(DIALOG_EDIT) {
+        app.edit = None;
+    }
+
+    let mut close_rename = false;
+    let mut save_rename = false;
+    let mut rename_outcome = None;
+    if let Some(rename) = app.rename.as_mut() {
+        let title = match rename.target {
+            RenameTarget::Item { .. } => "重命名条目",
+            RenameTarget::Category { .. } => "重命名页面",
+        };
+        rename_outcome = ui.dialog(DIALOG_RENAME).title(title).children(|ui| {
+            let mut cancel = false;
+            let mut save = false;
+            let mut error = rename.error.clone();
+            ui.field("名称")
+                .required()
+                .when_some(error.take(), |f, e| f.error(e))
+                .children(|ui| {
+                    ui.text_input(&mut rename.name).autofocus();
+                });
+            ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("保存").primary().clicked() {
+                    save = true;
+                }
+            });
+            (cancel, save)
+        });
+    }
+    if let Some((cancel, save)) = rename_outcome {
+        if cancel {
+            close_rename = true;
+            app.rename = None;
+        } else if save {
+            save_rename = true;
+        }
+    }
+    if save_rename && finish_rename(app) {
+        close_rename = true;
+    }
+    if close_rename {
+        ui.close_dialog(DIALOG_RENAME);
+    }
+    if app.rename.is_some() && ui.dialog_dismissed(DIALOG_RENAME) {
+        app.rename = None;
+    }
+
+    let mut confirmed = false;
+    if let Some(confirm) = &app.confirm {
+        let (title, description) = match confirm {
+            Confirm::Item { name, .. } => (
+                String::from("删除条目？"),
+                format!("「{name}」会从所有页面移除，磁盘上的文件不会删除。"),
+            ),
+            Confirm::Category { name, .. } => (
+                String::from("删除页面？"),
+                format!("「{name}」和它里面的条目会一并移除，磁盘上的文件不会删除。"),
+            ),
+        };
+        confirmed = ui
+            .alert_dialog(DIALOG_CONFIRM, title)
+            .description(description)
+            .confirm("删除")
+            .danger()
+            .confirmed();
+    }
+    if confirmed {
+        match app.confirm.take() {
+            Some(Confirm::Item { guid, name }) if app.store.remove_item(&guid) => {
+                app.sources.borrow_mut().remove(&guid);
+                app.fix_selection();
+                app.persist_status(format!("已删除「{name}」"));
+            }
+            Some(Confirm::Category { index, name }) if app.store.remove_category(index) => {
+                app.fix_selection();
+                app.persist_status(format!("已删除页面「{name}」"));
+            }
+            _ => {}
+        }
+    } else if app.confirm.is_some() && !ui.is_dialog_open(DIALOG_CONFIRM) {
+        app.confirm = None;
+    }
+}
+
+/// 收下条目对话框的草稿；成功返回 `true`（关闭对话框）。校验失败把草稿留回去。
+fn finish_edit(app: &mut Launcher) -> bool {
+    let Some(edit) = app.edit.take() else {
+        return true;
+    };
+    let path = edit.path.trim().to_string();
+    if path.is_empty() {
+        let mut retry = edit;
+        retry.error = Some(String::from("请填写路径"));
+        app.edit = Some(retry);
+        return false;
+    }
+    let mut name = edit.name.trim().to_string();
+    if name.is_empty() {
+        name = store::default_title(&path);
+    }
+    if name.is_empty() {
+        name = path.clone();
+    }
+    let args = edit.args.trim().to_string();
+    let working_dir = edit.working_dir.trim().to_string();
+    match &edit.target {
+        EditTarget::Edit { guid } => {
+            let guid = guid.clone();
+            let Some(item) = app.store.apps.get_mut(&guid) else {
+                app.status = String::from("这个条目已经不在了");
+                return true;
+            };
+            if item.path != path {
+                item.link.clear();
+            }
+            item.name = name.clone();
+            item.path = path;
+            item.args = args;
+            item.working_dir = working_dir;
+            item.run_as_admin = edit.run_as_admin;
+            app.sources.borrow_mut().remove(&guid);
+            app.persist_status(format!("已更新 {name}"));
+        }
+        EditTarget::New { section, slot } => {
+            let section = *section;
+            if section >= app.store.categories.len() {
+                app.status = String::from("目标页面已经不在了");
+                return true;
+            }
+            let item = AppItem {
+                guid: store::new_guid(),
+                name: name.clone(),
+                path,
+                icon: String::new(),
+                runtime_ms: 0,
+                args,
+                working_dir,
+                run_as_admin: edit.run_as_admin,
+                link: String::new(),
+            };
+            let placed = match slot {
+                Some(slot)
+                    if *slot < app.store.slots_len(section)
+                        && app.store.at(section, *slot).is_none() =>
+                {
+                    app.store.set_slot(section, *slot, item);
+                    Some(CellRef {
+                        section,
+                        slot: *slot,
+                    })
+                }
+                Some(slot) => {
+                    let at = (*slot).min(app.store.slots_len(section));
+                    if app.store.insert_item(section, at, item).is_some() {
+                        Some(CellRef { section, slot: at })
+                    } else {
+                        None
+                    }
+                }
+                None => {
+                    let at = app.store.slots_len(section);
+                    if app.store.insert_item(section, at, item).is_some() {
+                        Some(CellRef { section, slot: at })
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(cell) = placed {
+                app.sel = Some(cell);
+                app.fix_selection();
+                app.persist_status(format!("已添加 {name}"));
+            } else {
+                app.status = String::from("添加失败：目标位置不可用");
+            }
+        }
+    }
+    true
+}
+
+/// 收下改名草稿；成功返回 `true`（关闭对话框）。
+fn finish_rename(app: &mut Launcher) -> bool {
+    let Some(rename) = app.rename.take() else {
+        return true;
+    };
+    let name = rename.name.trim().to_string();
+    if name.is_empty() {
+        let mut retry = rename;
+        retry.error = Some(String::from("名称不能为空"));
+        app.rename = Some(retry);
+        return false;
+    }
+    match rename.target {
+        RenameTarget::Item { guid } => {
+            let Some(item) = app.store.apps.get_mut(&guid) else {
+                app.status = String::from("这个条目已经不在了");
+                return true;
+            };
+            item.name = name.clone();
+            app.persist_status(format!("已重命名 {name}"));
+        }
+        RenameTarget::Category { index } => {
+            if app.store.rename_category(index, &name) {
+                app.persist_status(format!("已重命名页面「{name}」"));
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -325,55 +1240,130 @@ fn colors(ui: &Ui) -> Colors {
     }
 }
 
-fn top_bar(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
-    let mut toggle = false;
-    let mut cycle = false;
-    let toggle_label = format!("切到{}", app.mode.other().name());
-    let size_label = format!("图标{}", app.sizes.name());
+fn top_bar(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Action>) -> Response {
+    let mut add_files = false;
+    let mut add_page = false;
+    let mut query_changed = false;
+    let mut mode_changed = false;
+    let old_mode = app.mode;
+    let mut search_response = None;
     ui.container(
         Style::row()
             .w_fill()
             .h(TOP_BAR_H)
             .px(16.0)
+            .gap(12.0)
             .items_center()
             .justify_between()
             .bg(c.bg),
     )
     .children(|ui| {
         ui.row().gap(10.0).items_center().children(|ui| {
-            ui.text("Rust Launcher").text_size(14.0).text_color(c.fg);
-            ui.text(format_args!(
-                "{} 节 · {} 项",
-                app.store.categories.len(),
-                app.store.total_items()
-            ))
-            .text_size(11.0)
-            .text_color(c.muted_fg);
-            ui.text(app.status.as_str())
-                .text_size(11.0)
-                .text_color(c.muted_fg)
-                .truncate()
-                .w((app.win.0 - 420.0).max(80.0));
+            let search_w = (app.win.0 * 0.34).clamp(180.0, 320.0);
+            let response = ui
+                .text_input(&mut app.query)
+                .small()
+                .w(search_w)
+                .icon(IconName::Search)
+                .placeholder("搜索")
+                .clearable()
+                .aria_label("搜索")
+                .response();
+            if response.changed() {
+                query_changed = true;
+            }
+            search_response = Some(response);
+            if !app.status.is_empty() {
+                let status_w = (app.win.0 - search_w - 390.0).max(0.0);
+                if status_w >= 60.0 {
+                    ui.text(app.status.as_str())
+                        .text_size(11.0)
+                        .text_color(c.muted_fg)
+                        .truncate()
+                        .w(status_w);
+                }
+            }
         });
         ui.row().gap(8.0).items_center().children(|ui| {
-            if ui.button(toggle_label.as_str()).small().clicked() {
-                toggle = true;
+            if ui
+                .segmented(&mut app.mode)
+                .small()
+                .aria_label("布局")
+                .children(|group| {
+                    group.item(ViewMode::Paged, "分页");
+                    group.item(ViewMode::Scroll, "卷轴");
+                })
+            {
+                mode_changed = true;
             }
-            if ui.button(size_label.as_str()).small().clicked() {
-                cycle = true;
+            ui.segmented(&mut app.sizes)
+                .small()
+                .aria_label("图标")
+                .children(|group| {
+                    group.item(IconSize::Small, "小");
+                    group.item(IconSize::Medium, "中");
+                    group.item(IconSize::Large, "大");
+                });
+            if ui
+                .button("添加文件")
+                .icon(IconName::FilePlus)
+                .small()
+                .ghost()
+                .icon_only()
+                .tooltip("添加文件")
+                .clicked()
+            {
+                add_files = true;
+            }
+            if ui
+                .button("新建页面")
+                .icon(IconName::Plus)
+                .small()
+                .ghost()
+                .icon_only()
+                .tooltip("新建页面")
+                .clicked()
+            {
+                add_page = true;
             }
         });
     });
-    if toggle {
-        app.toggle();
+    if query_changed {
+        app.on_query_changed();
     }
-    if cycle {
-        app.sizes = app.sizes.next();
-        app.status = format!("图标：{}", app.sizes.name());
+    if mode_changed {
+        app.on_mode_changed(old_mode);
+    }
+    if add_files {
+        actions.push(Action::PickFiles);
+    }
+    if add_page {
+        actions.push(Action::NewCategory);
+    }
+    search_response.expect("搜索输入框已声明")
+}
+
+fn page_menu(ui: &mut Ui<'_>, app: &Launcher, actions: &mut Vec<Action>, index: usize, name: &str) {
+    if ui.menu_item("重命名…").clicked() {
+        actions.push(Action::RenameCategory {
+            index,
+            name: name.to_string(),
+        });
+    }
+    if ui.menu_item("复制页面").clicked() {
+        actions.push(Action::DuplicateCategory { index });
+    }
+    ui.menu_separator();
+    let removable = app.store.categories.len() > 1;
+    if ui.menu_item("删除页面").disabled(!removable).clicked() {
+        actions.push(Action::RequestDeleteCategory {
+            index,
+            name: name.to_string(),
+        });
     }
 }
 
-fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
+fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Action>) {
     let names: Vec<String> = app
         .store
         .categories
@@ -382,6 +1372,7 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
         .collect();
     let active = app.section.min(names.len().saturating_sub(1));
     let mut pick = None;
+    let mut add_page = false;
     ui.container(
         Style::row()
             .w_fill()
@@ -394,51 +1385,82 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
     .children(|ui| {
         for (i, name) in names.iter().enumerate() {
             let button = ui.button(name.as_str()).small();
-            if i == active {
-                if button.primary().clicked() {
-                    pick = Some(i);
-                }
-            } else if button.clicked() {
+            let button = if i == active {
+                button.primary()
+            } else {
+                button
+            };
+            let response = button.response();
+            if response.clicked() {
                 pick = Some(i);
             }
+            ui.context_menu(&response).children(|ui| {
+                page_menu(ui, app, actions, i, name);
+            });
         }
         if ui.button("+").small().clicked() {
-            pick = Some(active);
+            add_page = true;
         }
     });
     if let Some(index) = pick {
         app.section = index;
     }
+    if add_page {
+        actions.push(Action::NewCategory);
+    }
 
     let grid = Grid::new(ui.available_width(), app.sizes);
     app.grid = grid;
-    let section = app.section.min(app.store.categories.len().saturating_sub(1));
+    let section = app
+        .section
+        .min(app.store.categories.len().saturating_sub(1));
+    let cells = app.all_cells(section);
     let (_, resp) = ui.scroll().fill().children_with_response(|ui| {
-        grid_cells(ui, c, app, section, &grid, 0.0);
+        grid_cells(ui, c, app, &cells, &grid, 0.0, actions);
     });
     app.paged_offset = ui.scroll_offset(&resp);
     app.frames.clear();
-
-    press(app, ui);
+    app.frame_sections.clear();
+    app.view_cells = vec![cells];
 }
 
-fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
+fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Action>) {
     let grid = Grid::new(ui.available_width(), app.sizes);
     app.grid = grid;
+    let searching = app.searching();
+    let terms = if searching {
+        app.search_terms()
+    } else {
+        Vec::new()
+    };
 
-    let count = app.store.categories.len();
-    let mut frames = Vec::with_capacity(count);
+    let mut frames = Vec::new();
+    let mut frame_sections = Vec::new();
+    let mut view_cells = Vec::new();
     let mut top = PAD_TOP;
-    for category in &app.store.categories {
-        let height = SECTION_HEAD_H + grid.height(category.slots.len());
+    for section in 0..app.store.categories.len() {
+        let cells = if searching {
+            app.matching_cells(section, &terms)
+        } else {
+            app.all_cells(section)
+        };
+        if searching && cells.is_empty() {
+            continue;
+        }
+        let height = SECTION_HEAD_H + grid.height(cells.len());
         frames.push(Frame { top, height });
+        frame_sections.push(section);
+        view_cells.push(cells);
         top += height + SECTION_GAP;
     }
+    let frame_count = frames.len();
     app.frames = frames.clone();
+    app.frame_sections = frame_sections.clone();
+    app.view_cells = view_cells.clone();
 
     let win_h = app.win.1;
     let offset = app.offset;
-    let (_, resp) = ui.scroll().fill().children_with_response(|ui| {
+    let (_, scroll_resp) = ui.scroll().fill().children_with_response(|ui| {
         ui.container(
             Style::column()
                 .w_fill()
@@ -456,34 +1478,48 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
                 }
                 ui.container(Style::column().w_fill().h(frame.height).pt(SECTION_HEAD_H))
                     .children(|ui| {
-                        grid_cells(ui, c, app, index, &grid, 0.0);
+                        grid_cells(ui, c, app, &view_cells[index], &grid, 0.0, actions);
                     });
             }
         });
     });
 
-    app.offset = ui.scroll_offset(&resp);
-    // 跳转的这一帧不改「当前节」：等下一帧布局把偏移应用了，滚动位置自然给出它。
-    let jumping = app.pending_scroll.is_some();
-    if let Some(index) = app.pending_scroll.take()
-        && let Some(frame) = frames.get(index)
-    {
-        app.section = index;
-        ui.set_scroll_offset(&resp, (frame.top - PAD_TOP).max(0.0));
+    app.offset = ui.scroll_offset(&scroll_resp);
+    let resetting = app.scroll_top;
+    if resetting {
+        app.scroll_top = false;
+        app.offset = 0.0;
+        ui.set_scroll_offset(&scroll_resp, 0.0);
     }
-    if !jumping {
+    // 跳转的这一帧不改「当前节」：等下一帧布局把偏移应用了，滚动位置自然给出它。
+    let jumping = resetting || app.pending_scroll.is_some();
+    if let Some(index) = app.pending_scroll.take() {
+        let display = if searching {
+            frame_sections.iter().position(|&section| section == index)
+        } else {
+            Some(index)
+        };
+        if let Some(display) = display
+            && let Some(frame) = frames.get(display)
+        {
+            app.section = frame_sections[display];
+            ui.set_scroll_offset(&scroll_resp, (frame.top - PAD_TOP).max(0.0));
+        }
+    }
+    if !jumping && !frames.is_empty() {
         // 滚动位置决定「当前节」：最后一节已经滚到内容区顶部的。
-        app.section = frames
+        let display = frames
             .iter()
             .enumerate()
             .filter(|(_, frame)| frame.top - PAD_TOP <= app.offset + 1.0)
             .map(|(index, _)| index)
             .next_back()
             .unwrap_or(0);
+        app.section = frame_sections[display];
     }
 
     // 吸顶页签画在滚动区之外，按窗口坐标定位，不跟着内容走。
-    for (index, frame) in frames.iter().enumerate() {
+    for (display, frame) in frames.iter().enumerate() {
         let screen = TOP_BAR_H + frame.top - app.offset;
         let bottom = screen + frame.height;
         if bottom <= TOP_BAR_H + 1.0 || screen >= win_h {
@@ -491,32 +1527,28 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
         }
         let stick = sticky_y(screen, bottom, TOP_BAR_H);
         let stuck = stick > screen + 0.5;
-        header(ui, c, &app.store.categories[index], index, count, stick, stuck);
-    }
-
-    let input = ui.input();
-    let (pressed, pointer) = (input.pressed, input.pointer);
-    if pressed && let Some((x, y)) = pointer {
-        if let Some(index) = app.header_at(x, y) {
-            app.section = index;
-            if let Some(frame) = frames.get(index) {
-                ui.set_scroll_offset(&resp, (frame.top - PAD_TOP).max(0.0));
-            }
-        } else if let Some(cell) = app.hit(x, y) {
-            activate(app, cell);
+        let section = frame_sections[display];
+        let name = app.store.categories[section].name.clone();
+        let shown = view_cells[display].len();
+        let response = header(
+            ui,
+            c,
+            HeaderView {
+                title: &name,
+                count: shown,
+                index: display,
+                total: frame_count,
+                y: stick,
+                stuck,
+            },
+        );
+        if response.clicked() {
+            app.section = section;
+            ui.set_scroll_offset(&scroll_resp, (frame.top - PAD_TOP).max(0.0));
         }
-    }
-}
-
-/// 按下时的动作：点已选中的格子就启动，点别的先选中。
-fn press(app: &mut Launcher, ui: &mut Ui<'_>) {
-    let input = ui.input();
-    let (pressed, pointer) = (input.pressed, input.pointer);
-    if pressed
-        && let Some((x, y)) = pointer
-        && let Some(cell) = app.hit(x, y)
-    {
-        activate(app, cell);
+        ui.context_menu(&response).children(|ui| {
+            page_menu(ui, app, actions, section, &name);
+        });
     }
 }
 
@@ -529,17 +1561,27 @@ fn activate(app: &mut Launcher, cell: CellRef) {
 }
 
 /// 一节的网格：外层容器定高，格子全部按自己算的矩形绝对定位。
-fn grid_cells(ui: &mut Ui<'_>, c: &Colors, app: &Launcher, section: usize, grid: &Grid, top: f32) {
-    let slots = app.store.slots_len(section);
+fn grid_cells(
+    ui: &mut Ui<'_>,
+    c: &Colors,
+    app: &Launcher,
+    cells: &[CellRef],
+    grid: &Grid,
+    top: f32,
+    actions: &mut Vec<Action>,
+) {
+    let slots = cells.len();
     let height = grid.height(slots);
+    let searching = app.searching();
     ui.container(Style::column().w_fill().h(height))
         .children(|ui| {
-            for slot in 0..slots {
-                let rect = grid.cell_rect(slot, top);
-                let cell = CellRef { section, slot };
-                let item = app.store.at(section, slot);
+            for (index, cell) in cells.iter().copied().enumerate() {
+                let rect = grid.cell_rect(index, top);
+                let item = app.store.at(cell.section, cell.slot);
+                let info = item.map(|item| (item.guid.clone(), item.name.clone()));
                 let icon = item.and_then(|item| app.icon_of(item));
-                cell_view(
+                let mark = app.drag_mark.filter(|mark| mark.cell == cell);
+                let (_, response) = cell_view(
                     ui,
                     c,
                     CellDraw {
@@ -549,10 +1591,92 @@ fn grid_cells(ui: &mut Ui<'_>, c: &Colors, app: &Launcher, section: usize, grid:
                         m: grid.m,
                         selected: app.sel == Some(cell),
                         hovered: app.hover == Some(cell),
+                        file_over: app.file_over == Some(cell),
+                        drag_mark: mark.map(|mark| mark.after),
                     },
                 );
+
+                // 按下拖走 = 换位（空白格也能拖），松在另一格 = 移过去；搜索时结果经过过滤，不拖。
+                if !searching {
+                    ui.drag_source(&response, move || DragCell {
+                        section: cell.section,
+                        slot: cell.slot,
+                    });
+                    let mut target = ui.drop_target::<DragCell>(&response);
+                    let relative = target.pointer_relative();
+                    if let Some(from) = target.drop() {
+                        let after = relative.is_some_and(|(rx, _)| rx >= 0.5);
+                        actions.push(Action::DropCell {
+                            from,
+                            to: cell,
+                            after,
+                        });
+                    }
+                }
+
+                if response.clicked() {
+                    actions.push(Action::Activate(cell));
+                }
+
+                match info {
+                    Some((guid, name)) => {
+                        ui.context_menu(&response).children(|ui| {
+                            item_menu(ui, actions, cell, &guid, &name);
+                        });
+                    }
+                    None => {
+                        ui.context_menu(&response).children(|ui| {
+                            blank_menu(ui, actions, cell);
+                        });
+                    }
+                }
             }
         });
+}
+
+fn item_menu(ui: &mut Ui<'_>, actions: &mut Vec<Action>, cell: CellRef, guid: &str, name: &str) {
+    if ui.menu_item("启动").clicked() {
+        actions.push(Action::Launch(cell));
+    }
+    if ui.menu_item("编辑…").clicked() {
+        actions.push(Action::OpenEdit {
+            guid: guid.to_string(),
+        });
+    }
+    if ui.menu_item("重命名…").clicked() {
+        actions.push(Action::RenameItem {
+            guid: guid.to_string(),
+            name: name.to_string(),
+        });
+    }
+    if ui.menu_item("复制").clicked() {
+        actions.push(Action::DuplicateItem { cell });
+    }
+    if ui.menu_item("插入空白格").clicked() {
+        actions.push(Action::InsertBlank { cell });
+    }
+    ui.menu_separator();
+    if ui.menu_item("删除…").danger().clicked() {
+        actions.push(Action::RequestDeleteItem {
+            guid: guid.to_string(),
+            name: name.to_string(),
+        });
+    }
+}
+
+fn blank_menu(ui: &mut Ui<'_>, actions: &mut Vec<Action>, cell: CellRef) {
+    if ui.menu_item("在此添加…").clicked() {
+        actions.push(Action::OpenCreate {
+            section: cell.section,
+            slot: Some(cell.slot),
+        });
+    }
+    if ui.menu_item("插入空白格").clicked() {
+        actions.push(Action::InsertBlank { cell });
+    }
+    if ui.menu_item("删除空白格").clicked() {
+        actions.push(Action::DeleteBlank { cell });
+    }
 }
 
 /// 画一格要的东西。
@@ -563,10 +1687,13 @@ struct CellDraw<'a> {
     m: Metrics,
     selected: bool,
     hovered: bool,
+    file_over: bool,
+    /// `Some(after)` 表示拖动会落在这格的左边或右边。
+    drag_mark: Option<bool>,
 }
 
 /// 一格：图标（或占位）+ 最多两行名字。空白格只剩背景，照样能被选中、能被投放。
-fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) {
+fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> ((), Response) {
     let CellDraw {
         item,
         icon,
@@ -574,25 +1701,43 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) {
         m,
         selected,
         hovered,
+        file_over,
+        drag_mark,
     } = cell;
-    let background = if selected {
+    let drop_target = file_over || drag_mark.is_some();
+    let background = if drop_target {
+        c.accent.alpha(0.16)
+    } else if selected {
         c.accent.alpha(0.20)
     } else if hovered {
         c.muted
     } else {
         c.bg.alpha(0.0)
     };
-    ui.container(
-        Style::column()
-            .absolute()
-            .left(rect.x)
-            .top(rect.y)
-            .size(rect.w, rect.h)
-            .items_center()
-            .bg(background)
-            .rounded(8.0),
-    )
-    .children(|ui| {
+    let mut style = Style::column()
+        .absolute()
+        .left(rect.x)
+        .top(rect.y)
+        .size(rect.w, rect.h)
+        .items_center()
+        .bg(background)
+        .rounded(8.0);
+    if drop_target {
+        style = style.border(2.0, c.accent);
+    }
+    ui.container(style).children_with_response(|ui| {
+        if let Some(after) = drag_mark {
+            let x = if after { rect.w - 3.0 } else { 1.0 };
+            ui.container(
+                Style::column()
+                    .absolute()
+                    .left(x)
+                    .top(6.0)
+                    .w(2.0)
+                    .h(rect.h - 12.0)
+                    .bg(c.accent),
+            );
+        }
         let Some(item) = item else {
             return;
         };
@@ -631,7 +1776,7 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) {
                     .text_align(Align::Center)
                     .text_color(c.fg);
             });
-    });
+    })
 }
 
 fn hairline(ui: &mut Ui<'_>, c: &Colors, y: f32) {
@@ -645,15 +1790,24 @@ fn hairline(ui: &mut Ui<'_>, c: &Colors, y: f32) {
     );
 }
 
-fn header(
-    ui: &mut Ui<'_>,
-    c: &Colors,
-    category: &Category,
+struct HeaderView<'a> {
+    title: &'a str,
+    count: usize,
     index: usize,
     total: usize,
     y: f32,
     stuck: bool,
-) {
+}
+
+fn header(ui: &mut Ui<'_>, c: &Colors, view: HeaderView<'_>) -> Response {
+    let HeaderView {
+        title,
+        count,
+        index,
+        total,
+        y,
+        stuck,
+    } = view;
     let mut style = Style::row()
         .absolute()
         .inset_x(0.0)
@@ -666,12 +1820,10 @@ fn header(
     if stuck {
         style = style.shadow(8.0, 1.0, Color::hex(0x000000).alpha(0.08));
     }
-    ui.container(style).children(|ui| {
+    let (_, response) = ui.container(style).children_with_response(|ui| {
         ui.row().gap(8.0).items_center().children(|ui| {
-            ui.text(category.name.as_str())
-                .text_size(13.0)
-                .text_color(c.fg);
-            ui.text(format_args!("{}", category.slots.len()))
+            ui.text(title).text_size(13.0).text_color(c.fg);
+            ui.text(format_args!("{count}"))
                 .text_size(11.0)
                 .text_color(c.muted_fg);
         });
@@ -689,9 +1841,17 @@ fn header(
             );
         }
     });
+    response
 }
 
-fn keys(app: &mut Launcher, ui: &mut Ui<'_>) {
+fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
+    // 对话框里的按键归输入框与按钮管，别同时触发上层捷径。
+    if ui.is_dialog_open(DIALOG_EDIT)
+        || ui.is_dialog_open(DIALOG_RENAME)
+        || ui.is_dialog_open(DIALOG_CONFIRM)
+    {
+        return;
+    }
     if ui.shortcut_pressed(Shortcut::parse("mod-l").expect("mod-l")) {
         app.toggle();
     }
@@ -700,6 +1860,21 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>) {
         if ui.shortcut_pressed(key) {
             app.goto((n - 1) as usize);
         }
+    }
+    // 搜索框有焦点时，上下与回车拿去走结果，不让输入框吃掉。
+    let search_focus = search.is_some_and(Response::focused);
+    if search_focus && app.searching() {
+        let keys = ui.input().keys.clone();
+        if keys.contains(&Key::Down) {
+            app.move_sel(0, 1);
+        }
+        if keys.contains(&Key::Up) {
+            app.move_sel(0, -1);
+        }
+        if keys.contains(&Key::Enter) {
+            app.launch();
+        }
+        return;
     }
     if ui.key_pressed(Key::Left) {
         app.move_sel(-1, 0);
@@ -755,6 +1930,7 @@ mod tests {
     use super::*;
     use crate::store::Category;
     use cpui_test::{Harness, Role, Setup};
+    use std::path::Path;
 
     fn harness() -> Harness<Launcher> {
         Harness::with(Setup::new().size(920, 640), Launcher::demo())
@@ -788,11 +1964,11 @@ mod tests {
     }
 
     #[test]
-    fn toggle_button_switches_layout() {
+    fn layout_switch_changes_mode() {
         let mut h = harness();
-        h.click(Role::Button, "切到分页");
+        h.click(Role::RadioButton, "分页");
         assert_eq!(h.app.mode, ViewMode::Paged);
-        h.click(Role::Button, "切到长卷");
+        h.click(Role::RadioButton, "卷轴");
         assert_eq!(h.app.mode, ViewMode::Scroll);
     }
 
@@ -852,7 +2028,13 @@ mod tests {
         let rect = grid.cell_rect(1, 0.0);
         let y = TOP_BAR_H + SECTION_HEAD_H + rect.y + 10.0;
         h.click_at((rect.x + 10.0, y));
-        assert_eq!(h.app.sel, Some(CellRef { section: 0, slot: 1 }));
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 1
+            })
+        );
         assert!(h.app.status.contains("空的"), "{}", h.app.status);
     }
 
@@ -866,7 +2048,13 @@ mod tests {
         let y = TOP_BAR_H + SECTION_HEAD_H + rect.y + 10.0;
 
         h.click_at((x, y));
-        assert_eq!(h.app.sel, Some(CellRef { section: 0, slot: 0 }));
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 0
+            })
+        );
         assert!(h.app.status.contains("已选"), "{}", h.app.status);
 
         // 演示数据没有路径：启动会停下来说清楚，不会真起进程。
@@ -881,6 +2069,413 @@ mod tests {
         h.key(Key::Down);
         h.key(Key::Enter);
         assert!(h.app.status.contains("没有路径"), "{}", h.app.status);
+    }
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-launcher-app-{tag}-{}-{}",
+            std::process::id(),
+            store::new_guid()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    fn make_file(base: &Path, name: &str) -> PathBuf {
+        let path = base.join(name);
+        std::fs::write(&path, b"x").expect("写临时文件");
+        path
+    }
+
+    fn launcher_at(base: &Path, persist: bool) -> Launcher {
+        let mut launcher = Launcher::with_store(Store::open(base).store);
+        launcher.persist = persist;
+        launcher
+    }
+
+    fn cell_center(h: &Harness<Launcher>, section: usize, slot: usize) -> (f32, f32) {
+        let rect = h
+            .app
+            .cell_window_rect(CellRef { section, slot })
+            .expect("格子有矩形");
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
+    #[test]
+    fn dropping_files_fills_a_blank_and_saves() {
+        let base = temp_base("drop-blank");
+        let mut launcher = launcher_at(&base, true);
+        launcher.store.categories[0].slots = vec![None, None, None];
+        let file = make_file(&base, "note.txt");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher);
+        h.frame();
+        let at = cell_center(&h, 0, 1);
+        h.ctx.input.pointer = Some(at);
+        h.ctx.input.dropped.push(file);
+        h.frame();
+
+        assert_eq!(h.app.store.slots_len(0), 3, "填空白格不改变槽位数");
+        assert!(h.app.store.at(0, 0).is_none());
+        let item = h.app.store.at(0, 1).expect("空白格被填上");
+        assert_eq!(item.name, "note.txt");
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 1
+            })
+        );
+        assert!(h.app.status.contains("已添加"), "{}", h.app.status);
+
+        let reopened = Store::open(&base).store;
+        assert_eq!(
+            reopened.at(0, 1).map(|i| i.name.as_str()),
+            Some("note.txt"),
+            "落盘后能读回来"
+        );
+    }
+
+    #[test]
+    fn dropping_on_an_occupied_cell_inserts_by_half() {
+        let base = temp_base("drop-occupied");
+        let first = make_file(&base, "a");
+        let second = make_file(&base, "b");
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &[first]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        let rect = h
+            .app
+            .cell_window_rect(CellRef {
+                section: 0,
+                slot: 0,
+            })
+            .expect("格子有矩形");
+        let at = (rect.x + rect.w * 0.8, rect.y + rect.h / 2.0);
+        h.ctx.input.pointer = Some(at);
+        h.ctx.input.dropped.push(second);
+        h.frame();
+
+        assert_eq!(h.app.store.slots_len(0), 2);
+        assert_eq!(h.app.store.at(0, 0).map(|i| i.name.as_str()), Some("a"));
+        assert_eq!(h.app.store.at(0, 1).map(|i| i.name.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn dropping_past_the_grid_appends_to_the_section() {
+        let base = temp_base("drop-append");
+        let first = make_file(&base, "a");
+        let second = make_file(&base, "b");
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &[first]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        let rect = h
+            .app
+            .cell_window_rect(CellRef {
+                section: 0,
+                slot: 0,
+            })
+            .expect("格子有矩形");
+        let at = (rect.x + 10.0, rect.y + rect.h + 10.0);
+        assert!(h.app.hit(at.0, at.1).is_none(), "落点在格子外");
+        h.ctx.input.pointer = Some(at);
+        h.ctx.input.dropped.push(second);
+        h.frame();
+
+        assert_eq!(h.app.store.slots_len(0), 2);
+        assert_eq!(h.app.store.at(0, 1).map(|i| i.name.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn dragging_a_cell_reorders_it() {
+        let base = temp_base("drag-reorder");
+        let files: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|name| make_file(&base, name))
+            .collect();
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &files);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        let from = cell_center(&h, 0, 0);
+        let rect = h
+            .app
+            .cell_window_rect(CellRef {
+                section: 0,
+                slot: 2,
+            })
+            .expect("格子有矩形");
+        let to = (rect.x + rect.w * 0.8, rect.y + rect.h / 2.0);
+        h.drag_at(from, to);
+
+        let names: Vec<_> = (0..3)
+            .map(|slot| h.app.store.at(0, slot).map(|i| i.name.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![Some("b".into()), Some("c".into()), Some("a".into())]
+        );
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 2
+            })
+        );
+        assert!(h.app.status.contains("已移动"), "{}", h.app.status);
+    }
+
+    #[test]
+    fn context_menu_renames_an_item() {
+        let base = temp_base("rename-item");
+        let first = make_file(&base, "a");
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &[first]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        h.secondary_click_at(cell_center(&h, 0, 0));
+        h.click(Role::MenuItem, "重命名…");
+        assert!(h.app.rename.is_some(), "改名框打开了");
+        h.click(Role::TextInput, "名称");
+        h.shortcut(Shortcut::command('a'));
+        h.type_text("Alpha");
+        h.click(Role::Button, "保存");
+
+        assert_eq!(h.app.store.at(0, 0).map(|i| i.name.as_str()), Some("Alpha"));
+        assert!(h.app.rename.is_none(), "保存后对话框关掉");
+        assert!(h.app.status.contains("已重命名"), "{}", h.app.status);
+    }
+
+    #[test]
+    fn context_menu_edits_an_item() {
+        let base = temp_base("edit-item");
+        let first = make_file(&base, "a");
+        let second = make_file(&base, "b.exe");
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &[first]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        h.secondary_click_at(cell_center(&h, 0, 0));
+        h.click(Role::MenuItem, "编辑…");
+        h.click(Role::TextInput, "路径");
+        h.shortcut(Shortcut::command('a'));
+        h.type_text(&second.to_string_lossy());
+        h.click(Role::Button, "保存");
+
+        let item = h.app.store.at(0, 0).expect("条目还在");
+        assert_eq!(item.path, second.to_string_lossy());
+        assert_eq!(item.name, "a", "名字没改就保持原样");
+    }
+
+    #[test]
+    fn context_menu_deletes_an_item_after_confirmation() {
+        let base = temp_base("delete-item");
+        let first = make_file(&base, "a");
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &[first]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        h.secondary_click_at(cell_center(&h, 0, 0));
+        h.click(Role::MenuItem, "删除…");
+        assert!(h.app.confirm.is_some(), "先弹确认框");
+        h.click(Role::Button, "删除");
+
+        assert_eq!(h.app.store.slots_len(0), 0);
+        assert_eq!(h.app.store.apps.len(), 0);
+        assert!(h.app.confirm.is_none());
+    }
+
+    #[test]
+    fn blank_cell_menu_creates_an_item() {
+        let base = temp_base("create-item");
+        let mut launcher = launcher_at(&base, false);
+        launcher.store.categories[0].slots = vec![None];
+        let file = make_file(&base, "tool.exe");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher);
+        h.frame();
+        h.secondary_click_at(cell_center(&h, 0, 0));
+        h.click(Role::MenuItem, "在此添加…");
+        h.click(Role::TextInput, "路径");
+        h.type_text(&file.to_string_lossy());
+        h.click(Role::Button, "保存");
+
+        assert_eq!(h.app.store.slots_len(0), 1);
+        let item = h.app.store.at(0, 0).expect("新条目落在空白格");
+        assert_eq!(item.name, "tool");
+        assert_eq!(item.path, file.to_string_lossy());
+    }
+
+    #[test]
+    fn top_bar_adds_a_page_and_the_tab_menu_renames_and_removes_it() {
+        let base = temp_base("pages");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
+        h.frame();
+        h.click(Role::Button, "新建页面");
+        assert_eq!(h.app.store.categories.len(), 2);
+        assert_eq!(h.app.section, 1);
+        assert_eq!(h.app.store.categories[1].name, "新页面");
+        h.click(Role::RadioButton, "分页");
+        h.secondary_click(Role::Button, "新页面");
+        h.click(Role::MenuItem, "重命名…");
+        h.click(Role::TextInput, "名称");
+        h.shortcut(Shortcut::command('a'));
+        h.type_text("Work");
+        h.click(Role::Button, "保存");
+        assert_eq!(h.app.store.categories[1].name, "Work");
+
+        h.click(Role::Button, "新建页面");
+        assert_eq!(h.app.store.categories[2].name, "新页面", "新页面不带序号");
+
+        h.secondary_click(Role::Button, "Work");
+        h.click(Role::MenuItem, "删除页面");
+        assert_eq!(
+            h.app.store.categories.len(),
+            2,
+            "空页面直接删掉，不留确认框"
+        );
+        assert!(h.app.confirm.is_none());
+    }
+
+    fn search_store() -> Store {
+        let mut store = Store::empty(Path::new("."));
+        store.categories.clear();
+        let pages: [(&str, &[(&str, &str)]); 2] = [
+            ("第一页", &[("Alpha", ""), ("Beta", "C:\\Tools\\Notes.txt")]),
+            ("第二页", &[("Gamma", ""), ("Alphabet", "")]),
+        ];
+        for (page, items) in pages {
+            let mut slots = Vec::new();
+            for (name, path) in items {
+                let guid = store::new_guid();
+                store.apps.insert(
+                    guid.clone(),
+                    AppItem {
+                        guid: guid.clone(),
+                        name: (*name).to_string(),
+                        path: (*path).to_string(),
+                        ..AppItem::default()
+                    },
+                );
+                slots.push(Some(guid));
+            }
+            store.categories.push(Category {
+                guid: store::new_guid(),
+                name: page.to_string(),
+                slots,
+            });
+        }
+        store
+    }
+
+    #[test]
+    fn search_filters_items_in_scroll_sections_and_matches_path() {
+        let mut h = Harness::with(
+            Setup::new().size(920, 640),
+            Launcher::with_store(search_store()),
+        );
+        h.frame();
+        h.click(Role::TextInput, "搜索");
+        h.type_text("alpha");
+        assert!(h.app.searching());
+        assert_eq!(h.app.frames.len(), 2, "两节都有命中");
+        assert_eq!(
+            h.app.view_cells[0],
+            vec![CellRef {
+                section: 0,
+                slot: 0
+            }]
+        );
+        assert_eq!(
+            h.app.view_cells[1],
+            vec![CellRef {
+                section: 1,
+                slot: 1
+            }]
+        );
+        assert_eq!(h.app.store.apps.len(), 4, "搜索不改数据");
+
+        // 点结果走原来的格子交互。
+        let cell = CellRef {
+            section: 0,
+            slot: 0,
+        };
+        let rect = h.app.cell_window_rect(cell).expect("结果有矩形");
+        h.click_at((rect.x + 10.0, rect.y + 10.0));
+        assert_eq!(h.app.sel, Some(cell));
+
+        // 路径也参与匹配，且大小写不敏感。
+        h.click(Role::TextInput, "搜索");
+        h.shortcut(Shortcut::command('a'));
+        h.type_text("notes");
+        assert_eq!(h.app.frames.len(), 1);
+        assert_eq!(
+            h.app.view_cells[0],
+            vec![CellRef {
+                section: 0,
+                slot: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn search_arrow_keys_walk_results_and_enter_launches() {
+        let mut h = Harness::with(
+            Setup::new().size(920, 640),
+            Launcher::with_store(search_store()),
+        );
+        h.frame();
+        h.click(Role::TextInput, "搜索");
+        h.type_text("alpha");
+        h.key(Key::Down);
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 0
+            })
+        );
+        h.key(Key::Down);
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 1,
+                slot: 1
+            }),
+            "向下越过节边界到下一节命中"
+        );
+        h.key(Key::Enter);
+        assert!(h.app.status.contains("没有路径"), "{}", h.app.status);
+    }
+
+    #[test]
+    fn search_uses_scroll_layout_even_in_paged_mode_and_clears_back() {
+        let mut h = Harness::with(
+            Setup::new().size(920, 640),
+            Launcher::with_store(search_store()),
+        );
+        h.frame();
+        h.click(Role::RadioButton, "分页");
+        assert_eq!(h.app.mode, ViewMode::Paged);
+        h.click(Role::TextInput, "搜索");
+        h.type_text("beta");
+        assert!(h.app.searching());
+        assert_eq!(h.app.content_top, TOP_BAR_H, "搜索时按卷轴布局排");
+        assert_eq!(h.app.frames.len(), 1);
+
+        h.type_text("x");
+        assert!(h.app.frames.is_empty(), "没有命中时不画节");
+        h.shortcut(Shortcut::command('a'));
+        h.key(Key::Backspace);
+        assert!(!h.app.searching());
+        h.frame();
+        assert_eq!(
+            h.app.content_top,
+            TOP_BAR_H + TABS_H,
+            "清空搜索回到分页布局"
+        );
+        assert!(h.app.frames.is_empty(), "分页布局没有卷轴 frames");
+        assert_eq!(h.app.view_cells.len(), 1);
     }
 }
 
@@ -904,7 +2499,7 @@ mod snapshots {
     #[test]
     fn paged_layout() {
         let mut h = harness();
-        h.click(Role::Button, "切到分页");
+        h.click(Role::RadioButton, "分页");
         h.assert_snapshot("paged");
     }
 

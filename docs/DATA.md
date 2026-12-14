@@ -118,8 +118,15 @@
 - 先写 `go-launcher-data.json.tmp`，再 `rename` 替换正式文件，中途失败不会留下半个文件；
 - `settings` 五个键全部写出（与 mygo 一致），条目与页面按当前内存状态写回。
 
-M1 的界面还用不到新建/删除条目，写侧（`save` / `stored`）由测试覆盖，M2 拖入落地时接上界面。
-界面上的增删改一律改内存里的 `Store`，由 store 统一落盘，不各自写文件。
+M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、移动、删条目/空白格/页面都在内存里改 `Store`，
+再由 `Store::save()` 原子落盘（`Launcher` 的持久标志为真时；`--demo` 与测试默认不写盘）。写不进去不
+回滚内存，只在状态栏追加「保存失败：…」。
+
+界面用到的写操作都在 `Store` 上：`item_from_path`（解析 `.lnk`、填名字/参数/工作目录/`link`）、
+`add_paths_at`、`insert_item`、`set_slot`、`fill_blank`、`insert_blank`、`delete_blank`、`move_slot`、
+`move_slot_to`、`duplicate_item`、`remove_item`、`prune_orphans`、`add_category`、
+`duplicate_category`、`rename_category`、`remove_category`。删条目会去掉它在所有页面的引用；删页面或
+清掉最后一个引用后由 `prune_orphans` 清掉池里没人引用的条目。页面至少留一张。
 
 ## 路径
 

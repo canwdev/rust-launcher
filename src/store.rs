@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform;
+
 /// 数据目录名，是磁盘格式的一部分（与 mygo 同名，方便直接读它的数据）。
 pub const DATA_DIR: &str = "mygo-launcher-data";
 /// 数据文件名，同样是磁盘格式的一部分。
@@ -125,7 +127,6 @@ struct StoreFile {
 }
 
 /// 写回文件时的形状：`settings` 的五个键全部写出，与 mygo 一致。
-#[allow(dead_code)]
 #[derive(Serialize)]
 struct StoreOut<'a> {
     version: i64,
@@ -134,7 +135,6 @@ struct StoreOut<'a> {
     settings: SettingsOut,
 }
 
-#[allow(dead_code)]
 #[derive(Serialize)]
 struct SettingsOut {
     absolute_paths: bool,
@@ -146,8 +146,6 @@ struct SettingsOut {
 
 /// 启动器的全部数据，外加它从哪来、相对路径以哪为基准。
 ///
-/// 写侧（`save` / `stored` / `version`）M2 新建条目时才由界面调用，先由测试看着。
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Store {
     pub version: i64,
@@ -166,13 +164,7 @@ pub struct Loaded {
     pub note: Option<String>,
 }
 
-#[allow(dead_code)]
 impl Store {
-    /// 数据目录：`<基准>/mygo-launcher-data`。
-    pub fn dir(&self) -> PathBuf {
-        self.path.parent().map_or_else(PathBuf::new, Path::to_path_buf)
-    }
-
     /// 空数据：一个空页面。
     pub fn empty(base: &Path) -> Store {
         let mut store = Store {
@@ -195,7 +187,7 @@ impl Store {
         store
     }
 
-    /// 演示数据：5 节 116 项，无路径（画占位图标）。M2 拖入落地后删。
+    /// 演示数据：5 节 116 项，无路径（画占位图标）。测试与 `--demo` 用。
     pub fn demo() -> Store {
         let counts = [26usize, 33, 18, 24, 15];
         let names = ["常用", "开发", "设计", "游戏", "系统"];
@@ -225,11 +217,6 @@ impl Store {
         store
     }
 
-    /// 条目总数（不是槽位数：空白格不算）。
-    pub fn total_items(&self) -> usize {
-        self.apps.len()
-    }
-
     /// 按 GUID 取条目。
     pub fn item(&self, guid: &str) -> Option<&AppItem> {
         self.apps.get(guid)
@@ -246,6 +233,272 @@ impl Store {
         self.categories
             .get(section)
             .map_or(0, |category| category.slots.len())
+    }
+
+    /// 从一条路径造条目：快捷方式解析出目标、参数与起始位置，名字取文件名。
+    /// 只改内存，不写盘、不碰图标线程。
+    pub fn item_from_path(&self, raw: &Path) -> Option<AppItem> {
+        let abs = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            self.base.join(raw)
+        };
+        let path_text = abs.to_string_lossy().into_owned();
+        if path_text.trim().is_empty() {
+            return None;
+        }
+        let name = default_title(&path_text);
+        if name.is_empty() {
+            return None;
+        }
+        let mut target = abs.clone();
+        let mut args = String::new();
+        let mut work_dir = String::new();
+        let mut link = String::new();
+        if crate::launch::is_shortcut(&path_text)
+            && let Ok(shortcut) = platform::resolve_shortcut(&path_text)
+            && !shortcut.target.is_empty()
+        {
+            target = PathBuf::from(&shortcut.target);
+            args = shortcut.args;
+            work_dir = shortcut.dir;
+            link = self.stored(&abs);
+        }
+        if work_dir.is_empty() {
+            work_dir = target
+                .parent()
+                .map(|parent| parent.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        Some(AppItem {
+            guid: new_guid(),
+            name,
+            path: self.stored(&target),
+            icon: String::new(),
+            runtime_ms: 0,
+            args,
+            working_dir: self.stored(Path::new(&work_dir)),
+            run_as_admin: false,
+            link,
+        })
+    }
+
+    /// 把条目放进池，再插进某一页的 `at` 位置（空白格不算槽位，先占位后挪都不改）。
+    pub fn insert_item(&mut self, section: usize, at: usize, mut item: AppItem) -> Option<String> {
+        if section >= self.categories.len() {
+            return None;
+        }
+        if item.guid.is_empty() {
+            item.guid = new_guid();
+        }
+        let guid = item.guid.clone();
+        self.apps.insert(guid.clone(), item);
+        let slots = &mut self.categories[section].slots;
+        let at = at.min(slots.len());
+        slots.insert(at, Some(guid.clone()));
+        Some(guid)
+    }
+
+    /// 把几条路径变成条目，依次插进某一页的 `at` 位置；返回加进去的 GUID。
+    pub fn add_paths_at(&mut self, section: usize, at: usize, paths: &[PathBuf]) -> Vec<String> {
+        if section >= self.categories.len() {
+            return Vec::new();
+        }
+        let mut at = at.min(self.categories[section].slots.len());
+        let mut added = Vec::with_capacity(paths.len());
+        for path in paths {
+            let Some(item) = self.item_from_path(path) else {
+                continue;
+            };
+            if let Some(guid) = self.insert_item(section, at, item) {
+                added.push(guid);
+                at += 1;
+            }
+        }
+        added
+    }
+
+    /// 填进一个空白格；那一格不是空白或越界时返回 `false`。
+    pub fn fill_blank(&mut self, section: usize, slot: usize, raw: &Path) -> Option<String> {
+        let is_blank = self
+            .categories
+            .get(section)
+            .and_then(|category| category.slots.get(slot))
+            .is_some_and(Option::is_none);
+        if !is_blank {
+            return None;
+        }
+        let mut item = self.item_from_path(raw)?;
+        if item.guid.is_empty() {
+            item.guid = new_guid();
+        }
+        let guid = item.guid.clone();
+        self.apps.insert(guid.clone(), item);
+        self.categories[section].slots[slot] = Some(guid.clone());
+        Some(guid)
+    }
+
+    /// 在一格里直接放一个条目（新建对话框填空白格用）。
+    pub fn set_slot(&mut self, section: usize, slot: usize, item: AppItem) -> Option<String> {
+        let slots = &mut self.categories.get_mut(section)?.slots;
+        if slot >= slots.len() {
+            return None;
+        }
+        let mut item = item;
+        if item.guid.is_empty() {
+            item.guid = new_guid();
+        }
+        let guid = item.guid.clone();
+        self.apps.insert(guid.clone(), item);
+        slots[slot] = Some(guid.clone());
+        Some(guid)
+    }
+
+    /// 在某一页的槽位中间插一个空白格（`null`）。
+    pub fn insert_blank(&mut self, section: usize, at: usize) -> bool {
+        let Some(category) = self.categories.get_mut(section) else {
+            return false;
+        };
+        let at = at.min(category.slots.len());
+        category.slots.insert(at, None);
+        true
+    }
+
+    /// 删掉一个空白格；有内容的格子不走这里。
+    pub fn delete_blank(&mut self, section: usize, slot: usize) -> bool {
+        let Some(category) = self.categories.get_mut(section) else {
+            return false;
+        };
+        if category.slots.get(slot) != Some(&None) {
+            return false;
+        }
+        category.slots.remove(slot);
+        true
+    }
+
+    /// 把某一页的槽位从 `from` 挪到 `to`（`to` 是挪完后的下标）；空白格也照搬。
+    pub fn move_slot(&mut self, section: usize, from: usize, to: usize) -> bool {
+        let Some(category) = self.categories.get_mut(section) else {
+            return false;
+        };
+        if from >= category.slots.len() || to >= category.slots.len() {
+            return false;
+        }
+        if from == to {
+            return false;
+        }
+        let value = category.slots.remove(from);
+        category.slots.insert(to, value);
+        true
+    }
+
+    /// 把一格（含空白）挪到另一页的 `at` 位置；同一页也可用。
+    pub fn move_slot_to(
+        &mut self,
+        from_section: usize,
+        from_slot: usize,
+        to_section: usize,
+        at: usize,
+    ) -> bool {
+        if from_section >= self.categories.len() || to_section >= self.categories.len() {
+            return false;
+        }
+        if from_slot >= self.categories[from_section].slots.len() {
+            return false;
+        }
+        let value = self.categories[from_section].slots.remove(from_slot);
+        let slots = &mut self.categories[to_section].slots;
+        let at = at.min(slots.len());
+        slots.insert(at, value);
+        true
+    }
+
+    /// 删除条目：所有页面里的引用一起去掉，再从条目池移除。
+    pub fn remove_item(&mut self, guid: &str) -> bool {
+        let mut removed = false;
+        for category in &mut self.categories {
+            let before = category.slots.len();
+            category.slots.retain(|slot| slot.as_deref() != Some(guid));
+            removed |= category.slots.len() != before;
+        }
+        if self.apps.remove(guid).is_some() {
+            removed = true;
+        }
+        removed
+    }
+
+    /// 复制一格里的条目（新 GUID、名字加「副本」、时长归零），插在 `slot` 后面。
+    pub fn duplicate_item(&mut self, section: usize, slot: usize) -> Option<String> {
+        let guid = self.categories.get(section)?.slots.get(slot)?.as_deref()?;
+        let source = self.apps.get(guid)?.clone();
+        let mut copy = source;
+        copy.guid = new_guid();
+        copy.name = format!("{} 副本", copy.name);
+        copy.runtime_ms = 0;
+        let new_guid = copy.guid.clone();
+        self.apps.insert(new_guid.clone(), copy);
+        let slots = &mut self.categories[section].slots;
+        let at = (slot + 1).min(slots.len());
+        slots.insert(at, Some(new_guid.clone()));
+        Some(new_guid)
+    }
+
+    /// 去掉没有任何页面引用的条目，返回清掉的条数。
+    pub fn prune_orphans(&mut self) -> usize {
+        let mut referenced = std::collections::HashSet::new();
+        for category in &self.categories {
+            for slot in category.slots.iter().flatten() {
+                referenced.insert(slot.as_str());
+            }
+        }
+        let before = self.apps.len();
+        self.apps
+            .retain(|guid, _| referenced.contains(guid.as_str()));
+        before - self.apps.len()
+    }
+
+    /// 新建一个空页面（名字由调用方给），返回它的下标。
+    pub fn add_category(&mut self, name: &str) -> usize {
+        self.categories.push(Category {
+            guid: new_guid(),
+            name: name.to_string(),
+            slots: Vec::new(),
+        });
+        self.categories.len() - 1
+    }
+
+    /// 复制页面：槽位排布照抄、条目共用（池里不复制条目），名字加「副本」。
+    pub fn duplicate_category(&mut self, index: usize) -> Option<usize> {
+        let source = self.categories.get(index)?.clone();
+        self.categories.push(Category {
+            guid: new_guid(),
+            name: format!("{} 副本", source.name),
+            slots: source.slots,
+        });
+        Some(self.categories.len() - 1)
+    }
+
+    /// 删页面；最后一页不删（返回 `false`）。
+    pub fn remove_category(&mut self, index: usize) -> bool {
+        if self.categories.len() <= 1 || index >= self.categories.len() {
+            return false;
+        }
+        self.categories.remove(index);
+        self.prune_orphans();
+        true
+    }
+
+    /// 给页面改名；空名字忽略。
+    pub fn rename_category(&mut self, index: usize, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(category) = self.categories.get_mut(index) else {
+            return false;
+        };
+        category.name = name.to_string();
+        true
     }
 
     /// 图标来源：用户指定的图标 → 快捷方式 → 目标本身。
@@ -463,8 +716,10 @@ fn counter() -> u64 {
 }
 
 fn shown(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into())
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into(),
+    )
 }
 
 fn strip_bom(data: &[u8]) -> &[u8] {
@@ -509,7 +764,6 @@ pub fn new_guid() -> String {
     )
 }
 
-#[allow(dead_code)]
 /// 允许在存盘路径里出现的环境变量，最长的匹配优先（`%APPDATA%` 胜过包含它的 `%USERPROFILE%`）。
 const ENV_ROOTS: [&str; 8] = [
     "APPDATA",
@@ -552,7 +806,6 @@ fn expand_env(path: &str) -> String {
 }
 
 /// 绝对路径 → `%VAR%\…`；不在任何一个已知根下时返回 `None`。
-#[allow(dead_code)]
 fn env_form(path: &str) -> Option<String> {
     let mut best: Option<(usize, &str, String)> = None;
     for name in ENV_ROOTS {
@@ -571,7 +824,6 @@ fn env_form(path: &str) -> Option<String> {
 }
 
 /// `path` 是不是 `root` 或它里面的路径，大小写不敏感（与 Windows 一致）。
-#[allow(dead_code)]
 fn has_path_prefix(path: &str, root: &str) -> bool {
     if path.len() < root.len() {
         return false;
@@ -698,7 +950,10 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
             .collect();
         assert_eq!(kept.len(), 1, "坏文件留了一份底");
-        assert!(!dir.join(SAVE_FILE).exists(), "原位置留空，下次保存写新文件");
+        assert!(
+            !dir.join(SAVE_FILE).exists(),
+            "原位置留空，下次保存写新文件"
+        );
     }
 
     #[test]
@@ -739,7 +994,10 @@ mod tests {
         let inside = base.join("icons").join("a.png");
         assert_eq!(
             store.stored(&inside),
-            Path::new("icons").join("a.png").to_string_lossy().into_owned()
+            Path::new("icons")
+                .join("a.png")
+                .to_string_lossy()
+                .into_owned()
         );
         assert_eq!(store.resolve("icons\\a.png"), inside);
 
@@ -760,7 +1018,10 @@ mod tests {
 
         if let Ok(root) = std::env::var("USERPROFILE") {
             let path = format!("{root}\\Documents");
-            assert_eq!(env_form(&path), Some(String::from("%USERPROFILE%\\Documents")));
+            assert_eq!(
+                env_form(&path),
+                Some(String::from("%USERPROFILE%\\Documents"))
+            );
             assert_eq!(expand_env("%USERPROFILE%\\Documents"), path);
         }
     }
@@ -769,8 +1030,13 @@ mod tests {
     fn demo_data_has_five_sections_and_no_paths() {
         let store = Store::demo();
         assert_eq!(store.categories.len(), 5);
-        assert_eq!(store.total_items(), 116);
-        assert!(store.categories.iter().all(|c| c.slots.iter().all(Option::is_some)));
+        assert_eq!(store.apps.len(), 116);
+        assert!(
+            store
+                .categories
+                .iter()
+                .all(|c| c.slots.iter().all(Option::is_some))
+        );
         assert!(store.apps.values().all(|item| item.path.is_empty()));
     }
 
@@ -783,5 +1049,117 @@ mod tests {
             assert_eq!(guid.as_bytes()[14], b'4', "版本位：{guid}");
             assert!(seen.insert(guid), "撞了");
         }
+    }
+
+    #[test]
+    fn paths_become_items_and_fill_a_blank_slot() {
+        let base = temp_dir("paths-items");
+        let tools = base.join("tools");
+        fs::create_dir_all(&tools).expect("建目录");
+        let note = tools.join("note.exe");
+        fs::write(&note, b"").expect("写文件");
+        let second = base.join("second.txt");
+        fs::write(&second, b"").expect("写文件");
+        let mut store = relative(&base);
+
+        let added = store.add_paths_at(0, 0, std::slice::from_ref(&note));
+        assert_eq!(added.len(), 1);
+        let item = store.at(0, 0).expect("有条目");
+        assert_eq!(item.name, "note", "名字取文件名，去掉 .exe");
+        assert_eq!(item.path, store.stored(&note));
+        assert_eq!(item.working_dir, store.stored(&tools));
+        assert_eq!(store.slots_len(0), 1);
+
+        assert!(store.insert_blank(0, 1), "插一个空白格");
+        assert_eq!(store.categories[0].slots[1], None);
+        assert_eq!(store.slots_len(0), 2);
+        assert!(store.fill_blank(0, 1, &second).is_some());
+        assert!(store.fill_blank(0, 1, &second).is_none(), "已占用不能再填");
+        assert_eq!(store.at(0, 1).map(|i| i.name.as_str()), Some("second.txt"));
+        assert_eq!(store.slots_len(0), 2);
+    }
+
+    #[test]
+    fn slots_reorder_duplicate_and_remove() {
+        let base = temp_dir("slots-edit");
+        let mut store = relative(&base);
+        let files: Vec<PathBuf> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                let path = base.join(name);
+                fs::write(&path, b"").expect("写文件");
+                path
+            })
+            .collect();
+        let guids = store.add_paths_at(0, 0, &files);
+        assert_eq!(guids.len(), 3);
+
+        assert!(store.move_slot(0, 0, 2), "a 挪到末尾");
+        let order: Vec<_> = store.categories[0].slots.clone();
+        assert_eq!(
+            order,
+            vec![
+                Some(guids[1].clone()),
+                Some(guids[2].clone()),
+                Some(guids[0].clone())
+            ]
+        );
+
+        let copy = store.duplicate_item(0, 1).expect("能复制");
+        assert_eq!(store.slots_len(0), 4);
+        assert_eq!(store.at(0, 2).map(|i| i.name.as_str()), Some("c 副本"));
+        assert_eq!(store.at(0, 2).map(|i| i.guid.as_str()), Some(copy.as_str()));
+
+        assert!(store.remove_item(&guids[1]));
+        assert_eq!(store.slots_len(0), 3, "引用跟着删，不留空位");
+        assert!(!store.apps.contains_key(&guids[1]));
+        assert!(store.prune_orphans() <= 1);
+
+        assert!(store.insert_blank(0, 1));
+        assert!(store.delete_blank(0, 1));
+        assert_eq!(store.slots_len(0), 3);
+        assert!(!store.delete_blank(0, 1), "有内容的格子不能当空白删");
+
+        // 挪到另一页，槽位连值一起过去。
+        store.add_category("第二页");
+        assert!(store.move_slot_to(0, 0, 1, 0));
+        assert_eq!(store.slots_len(0), 2);
+        assert_eq!(store.slots_len(1), 1);
+        assert_eq!(
+            store.at(1, 0).map(|i| i.guid.as_str()),
+            Some(guids[2].as_str())
+        );
+    }
+
+    #[test]
+    fn categories_add_duplicate_rename_and_prune() {
+        let base = temp_dir("categories");
+        let mut store = relative(&base);
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::write(&a, b"").expect("写文件");
+        fs::write(&b, b"").expect("写文件");
+        let ga = store.add_paths_at(0, 0, &[a])[0].clone();
+
+        let second = store.add_category("第二页");
+        assert_eq!(second, 1);
+        let gb = store.add_paths_at(1, 0, &[b])[0].clone();
+
+        let copy = store.duplicate_category(1).expect("能复制");
+        assert_eq!(store.categories[copy].name, "第二页 副本");
+        assert_eq!(
+            store.categories[copy].slots, store.categories[1].slots,
+            "槽位排布照抄"
+        );
+
+        assert!(store.remove_category(0), "能删第一页");
+        assert!(!store.apps.contains_key(&ga), "只属于被删页面的条目被清掉");
+        assert!(store.apps.contains_key(&gb), "别的页面还引用着就留着");
+
+        assert!(store.rename_category(0, "工作"));
+        assert_eq!(store.categories[0].name, "工作");
+        assert!(!store.rename_category(0, "  "), "空名字忽略");
+        assert!(store.remove_category(0));
+        assert!(!store.remove_category(0), "最后一页留着");
     }
 }

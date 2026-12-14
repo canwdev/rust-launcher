@@ -1,7 +1,7 @@
 //! 网格几何。
 //!
 //! 全部自己算：格子在哪、指针落在哪一格、总高多少，都不从控件反读 bounds。
-//! 尺寸取 mygo 的三档（`src/icon_size.go`），长卷布局与分页布局共用这一套。
+//! 尺寸取 mygo 的三档（`src/icon_size.go`），卷轴布局与分页布局共用这一套。
 
 use cpui::Rect;
 
@@ -9,9 +9,9 @@ use cpui::Rect;
 pub const TOP_BAR_H: f32 = 50.0;
 /// 分页布局的页签行高度。
 pub const TABS_H: f32 = 40.0;
-/// 长卷布局每节吸顶页签的高度。
+/// 卷轴布局每节吸顶页签的高度。
 pub const SECTION_HEAD_H: f32 = 38.0;
-/// 长卷布局两节之间的距离。
+/// 卷轴布局两节之间的距离。
 pub const SECTION_GAP: f32 = 10.0;
 
 /// 网格四周留白：左右对齐、顶部一点、底部留给加号。
@@ -58,22 +58,6 @@ impl IconSize {
                 cell_h: 112.0,
                 font: 13.0,
             },
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            IconSize::Small => "小",
-            IconSize::Medium => "中",
-            IconSize::Large => "大",
-        }
-    }
-
-    pub fn next(self) -> IconSize {
-        match self {
-            IconSize::Small => IconSize::Medium,
-            IconSize::Medium => IconSize::Large,
-            IconSize::Large => IconSize::Small,
         }
     }
 }
