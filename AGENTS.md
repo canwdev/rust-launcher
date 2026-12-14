@@ -6,9 +6,10 @@
 直接绘制，CPU 光栅化，没有 WebView、HTML 或前端构建。把程序、文件和文件夹连同图标列在页面里，
 单击启动；界面提供两种布局——**分页**（顶部页签 + 单页网格）与**长卷**（所有页纵向连成一条，页签吸顶）。
 
-`README.md` 面向用户，选型与范围见 [`docs/MVP.md`](docs/MVP.md)，界面规则见 [`docs/UI.md`](docs/UI.md)。
+`README.md` 面向用户，选型、计划、现状与交接见 [`docs/MVP.md`](docs/MVP.md)，界面规则见 [`docs/UI.md`](docs/UI.md)，数据规则见 [`docs/DATA.md`](docs/DATA.md)。
 
-当前是 M0：两种布局与几何已跑通，数据是演示数据；真实数据、图标、启动在 M1。
+当前是 M1：两种布局与几何已跑通；真实数据（mygo 同构 JSON）、后台图标抽取、启动（含提权与 `.lnk`）
+代码已落地并通过无头测试；真窗口验收（首帧、常驻内存、图标抽取、启动与 UAC、拖放、IME）还没做。
 
 ## 语言
 
@@ -31,8 +32,9 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 `.winc/run.json` 里的 dev / build 两个配置就是前两条，命令转发到 `scripts/`，别在两处各写一份构建步骤。
 自动重启没有内置：`cargo install cargo-watch` 后用 `cargo watch -x run`。
 
-- 依赖只有 `cpui`；`cpui-desktop`（单实例、托盘、全局快捷键）在 M4 接入，别提前加。
-- 单 crate、四个模块，全量编译约 2 秒；拆 crate 等到编译超过 30 秒再说。
+- 依赖：`cpui`（固定 `=0.3.0`）、`serde` + `serde_json`，仅 Windows 的 `windows-sys 0.61`（图标、`.lnk`、
+  `ShellExecuteExW`）；`cpui-desktop`（单实例、托盘、全局快捷键）在 M4 接入，别提前加。
+- 单 crate，模块见目录结构，全量编译约 2 秒；拆 crate 等到编译超过 30 秒再说。
 
 ## 界面
 
@@ -40,7 +42,7 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 「每帧重建」同类，但 CPUI 只重画脏区，空闲不画帧。照 0.x 的写法写，按 mygo 1.0 的规矩审：
 
 1. **几何自己算**：`grid.rs` 的 `cell_rect` / `slot_at` 是唯一真相，绘制与命中共用，不读控件 bounds。
-2. **格子的键是槽位下标**，页面的键是节下标；空白也是槽位（M1 接 mygo 数据后）。
+2. **格子的键是槽位下标**，页面的键是节下标；空白也是槽位（`slots` 里的 `null`）。
 3. **状态唯一且住在 `Launcher` 上**：选中、悬停、偏移、当前节、图标档位；不在 `ui()` 里造临时状态。
 4. **结构变了才换数据**：悬停/选中只改一个 `Option<CellRef>`。
 5. **覆盖层按窗口坐标画**：吸顶页签在滚动区之外声明，且在滚动区之后声明（后声明在上面）。
@@ -53,17 +55,22 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 
 ## 数据
 
-M0 用 `model.rs` 的演示数据（5 节 116 项）。M1 换成与 mygo 同构的
-`go-launcher-data.json`（`version` / `apps` / `categories` / `settings`，`slots` 里的 `null` 是空白格），
-读写规则与兼容策略见 `docs/DATA.md`（M1 补）。界面上任何"新建/删除"都改内存里的 store，
-由 store 统一落盘，不各自写文件。
+读写与 mygo 同构的 `go-launcher-data.json`（`version` / `apps` / `categories` / `settings`，
+`slots` 里的 `null` 是空白格），规则与兼容策略见 [`docs/DATA.md`](docs/DATA.md)。
+数据目录是 `<基准>/mygo-launcher-data/`，基准取 `RUST_LAUNCHER_DATA_HOME` → exe 目录 → 当前目录。
+坏文件先改名成 `.corrupt-<时间戳>` 留底再以默认数据启动；保存先写 `.tmp` 再 `rename`。
+界面上任何"新建/删除"都改内存里的 `store`，由 store 统一落盘，不各自写文件。
+`--demo` 用内置演示数据（5 节 116 项、无路径），不读数据文件；写侧（`save` / `stored`）等 M2 接界面。
 
 ## 测试
 
 - 行为测试用 `cpui-test` 的 `Harness`：不开窗口，按角色/文字找控件，也能 `click_at`、`scroll_at`、`key`。
-- 5 个行为用例 + 3 张快照；**吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。
-- 快照按系统各存一份（`tests/snapshots/windows/`）；只比像素，不比抗锯齿差异，换系统要重录。
-- 改界面后先看 `.new.png` / `.diff.png` 再重录；这两个文件不进版本库。
+- 28 个用例：9 个界面行为 + 4 张快照 + 3 个图标缓存 + 5 个启动计划 + 7 个数据读写。
+  **吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。
+- 快照按系统各存一份（`tests/snapshots/windows/`）：`scroll`、`scroll-sticky`、`paged`、`blank-slots`；
+  只比像素，不比抗锯齿差异，换系统要重录。
+- 改界面后先看 `.new.png` / `.diff.png` 再重录（`CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots`）；
+  这两个文件不进版本库。
 
 ## 变更日志
 
@@ -78,13 +85,17 @@ M0 用 `model.rs` 的演示数据（5 节 116 项）。M1 换成与 mygo 同构�
 ## 目录结构
 
 ```text
-src/main.rs      入口：窗口选项与 cpui::run
+src/main.rs      入口：窗口选项、--demo 与 cpui::run
 src/app.rs       状态、App 实现、两种布局、命中、键盘、测试
 src/grid.rs      几何与三档尺寸
-src/model.rs     演示数据（M1 → store.rs）
+src/store.rs     数据：mygo 同构 JSON 的读写、坏文件留底、路径解析
+src/icons.rs     图标：LRU 位图缓存（按路径+修改时间）与后台线程
+src/launch.rs    启动：条目 → 目标/参数/目录/提权
+src/platform/    Win32 集中处（windows.rs），非 Windows 走 other.rs 桩
 scripts/         dev.cmd / build.cmd（.winc/run.json 调用它们）
 .winc/run.json   dev 与 build 两个运行配置
-docs/MVP.md      选型与 MVP 计划
+docs/MVP.md      选型、里程碑、现状与交接
 docs/UI.md       布局、几何、吸顶、测试
+docs/DATA.md     数据文件字段、读写规则与兼容策略
 tests/snapshots/ 界面参考图（按系统分目录）
 ```

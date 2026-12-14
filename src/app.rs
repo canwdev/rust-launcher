@@ -1,12 +1,18 @@
 //! 应用状态、两种布局与输入。
 
-use cpui::{Align, App, Color, Key, Rect, Shortcut, Style, Ui};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use cpui::{Align, App, Bitmap, Color, Key, Rect, Shortcut, Style, Ui};
 
 use crate::grid::{
     CELL_GAP, Grid, IconSize, Metrics, PAD_BOTTOM, PAD_TOP, SECTION_GAP, SECTION_HEAD_H, TABS_H,
     TOP_BAR_H,
 };
-use crate::model::{Item, Section, Store};
+use crate::icons::Icons;
+use crate::launch;
+use crate::store::{self, AppItem, Category, Store};
 
 /// 分页：顶部页签 + 单页网格。
 /// 长卷：所有页纵向连成一条，页签吸顶，内容仍是网格。
@@ -32,7 +38,7 @@ impl ViewMode {
     }
 }
 
-/// 一格：哪一节、第几个槽位。空白槽不存在，所以不需要 `Option` 包槽位。
+/// 一格：哪一节、第几个槽位。空白槽也算槽位，所以不带 `Option`。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CellRef {
     pub section: usize,
@@ -47,7 +53,14 @@ struct Frame {
 }
 
 pub struct Launcher {
+    /// 唯一事实来源。
     store: Store,
+    /// 图标：位图缓存 + 后台抽取。
+    icons: Icons,
+    /// GUI 起来后第一次 `ui()` 里起图标线程，测试与演示数据不起。
+    prefetch: bool,
+    /// 条目 GUID → 图标来源路径。每帧去 stat 一遍太贵，按 GUID 记一次。
+    sources: RefCell<HashMap<String, Option<PathBuf>>>,
     mode: ViewMode,
     section: usize,
     sizes: IconSize,
@@ -66,9 +79,28 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// 演示数据：不开线程、不读文件，测试与快照用它。
     pub fn demo() -> Launcher {
+        Launcher::with_store(Store::demo())
+    }
+
+    /// 读真实数据；坏文件留底的话，启动后状态栏上说明一句。
+    pub fn open() -> Launcher {
+        let loaded = Store::open(&store::data_base());
+        let mut launcher = Launcher::with_store(loaded.store);
+        if let Some(note) = loaded.note {
+            launcher.status = note;
+        }
+        launcher.prefetch = true;
+        launcher
+    }
+
+    pub fn with_store(store: Store) -> Launcher {
         Launcher {
-            store: Store::demo(),
+            store,
+            icons: Icons::default(),
+            prefetch: false,
+            sources: RefCell::new(HashMap::new()),
             mode: ViewMode::Scroll,
             section: 0,
             sizes: IconSize::Medium,
@@ -81,7 +113,7 @@ impl Launcher {
             pending_scroll: None,
             content_top: TOP_BAR_H + TABS_H,
             win: (900.0, 640.0),
-            status: String::from("拖入文件、点页签切换；Ctrl+L 换布局"),
+            status: String::from("单击选中，再点一次或回车启动；Ctrl+L 换布局"),
         }
     }
 
@@ -98,7 +130,7 @@ impl Launcher {
     }
 
     fn goto(&mut self, index: usize) {
-        let last = self.store.sections.len().saturating_sub(1);
+        let last = self.store.categories.len().saturating_sub(1);
         let index = index.min(last);
         self.section = index;
         match self.mode {
@@ -108,10 +140,7 @@ impl Launcher {
     }
 
     fn move_sel(&mut self, dx: isize, dy: isize) {
-        let Some(section) = self.store.get(self.section) else {
-            return;
-        };
-        let slots = section.items.len();
+        let slots = self.store.slots_len(self.section);
         if slots == 0 {
             return;
         }
@@ -119,8 +148,7 @@ impl Launcher {
         let current = self
             .sel
             .filter(|s| s.section == self.section)
-            .map(|s| s.slot)
-            .unwrap_or(0) as isize;
+            .map_or(0, |s| s.slot) as isize;
         let row = current / cols + dy;
         let col = (current % cols + dx).clamp(0, cols - 1);
         let slot = (row.max(0) * cols + col) as usize;
@@ -132,24 +160,45 @@ impl Launcher {
         }
     }
 
+    /// 选中一格；空白格也选得上（M2 往里投放就靠它）。
     fn select(&mut self, cell: CellRef) {
         self.sel = Some(cell);
-        if let Some(item) = self.item(cell) {
-            self.status = format!("已选 {}（单击再确认启动；M1 接 ShellExecuteEx）", item.name);
-        }
+        self.status = match self.item_at(cell) {
+            Some(item) => format!("已选 {}（再点一次或回车启动）", item.name),
+            None => String::from("这一格是空的"),
+        };
     }
 
+    /// 启动选中的那一格。
     fn launch(&mut self) {
         let Some(cell) = self.sel else {
             return;
         };
-        if let Some(item) = self.item(cell) {
-            self.status = format!("启动 {}：M1 接 ShellExecuteEx", item.name);
-        }
+        let Some(item) = self.item_at(cell) else {
+            self.status = String::from("这一格是空的，没有可启动的条目");
+            return;
+        };
+        let name = item.name.clone();
+        self.status = match launch::start(&self.store, item) {
+            Ok(()) => format!("已启动 {name}"),
+            Err(reason) => format!("{name} 启动不了：{reason}"),
+        };
     }
 
-    fn item(&self, cell: CellRef) -> Option<&Item> {
-        self.store.get(cell.section)?.items.get(cell.slot)
+    fn item_at(&self, cell: CellRef) -> Option<&AppItem> {
+        self.store.at(cell.section, cell.slot)
+    }
+
+    /// 一格要画的图标；没有位图时返回 `None`，界面画占位。
+    fn icon_of(&self, item: &AppItem) -> Option<Bitmap> {
+        let source = {
+            let mut sources = self.sources.borrow_mut();
+            sources
+                .entry(item.guid.clone())
+                .or_insert_with(|| self.store.icon_source(item))
+                .clone()
+        }?;
+        self.icons.get(&source)
     }
 
     /// 指针落在哪一格；长卷布局里先让吸顶页签吃掉命中。
@@ -161,7 +210,7 @@ impl Launcher {
             ViewMode::Paged => {
                 let local_y = y - self.content_top + self.paged_offset;
                 self.grid
-                    .slot_at(x, local_y, self.section_len(self.section))
+                    .slot_at(x, local_y, self.store.slots_len(self.section))
                     .map(|slot| CellRef {
                         section: self.section,
                         slot,
@@ -180,7 +229,7 @@ impl Launcher {
                     }
                     return self
                         .grid
-                        .slot_at(x, y - grid_top, self.section_len(section))
+                        .slot_at(x, y - grid_top, self.store.slots_len(section))
                         .map(|slot| CellRef { section, slot });
                 }
                 None
@@ -207,10 +256,6 @@ impl Launcher {
         None
     }
 
-    fn section_len(&self, section: usize) -> usize {
-        self.store.get(section).map_or(0, |s| s.items.len())
-    }
-
     fn update_hover(&mut self, ui: &Ui) {
         self.hover = ui.input().pointer.and_then(|(x, y)| self.hit(x, y));
     }
@@ -224,6 +269,19 @@ fn sticky_y(top: f32, bottom: f32, floor: f32) -> f32 {
 
 impl App for Launcher {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.prefetch {
+            self.prefetch = false;
+            let waker = ui.waker();
+            let paths: Vec<PathBuf> = self
+                .store
+                .apps
+                .values()
+                .filter_map(|item| self.store.icon_source(item))
+                .collect();
+            self.icons.start(waker, paths);
+        }
+        self.icons.drain();
+
         self.win = ui.window_size();
         self.content_top = match self.mode {
             ViewMode::Paged => TOP_BAR_H + TABS_H,
@@ -286,7 +344,7 @@ fn top_bar(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
             ui.text("Rust Launcher").text_size(14.0).text_color(c.fg);
             ui.text(format_args!(
                 "{} 节 · {} 项",
-                app.store.sections.len(),
+                app.store.categories.len(),
                 app.store.total_items()
             ))
             .text_size(11.0)
@@ -316,7 +374,12 @@ fn top_bar(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
 }
 
 fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
-    let names: Vec<&'static str> = app.store.sections.iter().map(|s| s.name).collect();
+    let names: Vec<String> = app
+        .store
+        .categories
+        .iter()
+        .map(|category| category.name.clone())
+        .collect();
     let active = app.section.min(names.len().saturating_sub(1));
     let mut pick = None;
     ui.container(
@@ -330,7 +393,7 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
     )
     .children(|ui| {
         for (i, name) in names.iter().enumerate() {
-            let button = ui.button(*name).small();
+            let button = ui.button(name.as_str()).small();
             if i == active {
                 if button.primary().clicked() {
                     pick = Some(i);
@@ -349,32 +412,25 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
 
     let grid = Grid::new(ui.available_width(), app.sizes);
     app.grid = grid;
-    let section = app.section.min(app.store.sections.len().saturating_sub(1));
+    let section = app.section.min(app.store.categories.len().saturating_sub(1));
     let (_, resp) = ui.scroll().fill().children_with_response(|ui| {
         grid_cells(ui, c, app, section, &grid, 0.0);
     });
     app.paged_offset = ui.scroll_offset(&resp);
     app.frames.clear();
 
-    let input = ui.input();
-    let (pressed, pointer) = (input.pressed, input.pointer);
-    if pressed
-        && let Some((x, y)) = pointer
-        && let Some(cell) = app.hit(x, y)
-    {
-        app.select(cell);
-    }
+    press(app, ui);
 }
 
 fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
     let grid = Grid::new(ui.available_width(), app.sizes);
     app.grid = grid;
 
-    let count = app.store.sections.len();
+    let count = app.store.categories.len();
     let mut frames = Vec::with_capacity(count);
     let mut top = PAD_TOP;
-    for section in &app.store.sections {
-        let height = SECTION_HEAD_H + grid.height(section.items.len());
+    for category in &app.store.categories {
+        let height = SECTION_HEAD_H + grid.height(category.slots.len());
         frames.push(Frame { top, height });
         top += height + SECTION_GAP;
     }
@@ -391,9 +447,8 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
                 .gap(SECTION_GAP),
         )
         .children(|ui| {
-            for (index, _) in app.store.sections.iter().enumerate() {
-                let frame = frames[index];
-                // 预留：只声明与视口相交的节，其余留同样高的空块，总高不变。
+            for (index, frame) in frames.iter().enumerate() {
+                // 只声明与视口相交的节，其余留同样高的空块，总高不变。
                 let top = TOP_BAR_H + frame.top - offset;
                 if top + frame.height <= TOP_BAR_H || top >= win_h {
                     ui.container(Style::column().w_fill().h(frame.height));
@@ -436,15 +491,7 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
         }
         let stick = sticky_y(screen, bottom, TOP_BAR_H);
         let stuck = stick > screen + 0.5;
-        header(
-            ui,
-            c,
-            &app.store.sections[index],
-            index,
-            count,
-            stick,
-            stuck,
-        );
+        header(ui, c, &app.store.categories[index], index, count, stick, stuck);
     }
 
     let input = ui.input();
@@ -456,44 +503,78 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors) {
                 ui.set_scroll_offset(&resp, (frame.top - PAD_TOP).max(0.0));
             }
         } else if let Some(cell) = app.hit(x, y) {
-            app.select(cell);
+            activate(app, cell);
         }
+    }
+}
+
+/// 按下时的动作：点已选中的格子就启动，点别的先选中。
+fn press(app: &mut Launcher, ui: &mut Ui<'_>) {
+    let input = ui.input();
+    let (pressed, pointer) = (input.pressed, input.pointer);
+    if pressed
+        && let Some((x, y)) = pointer
+        && let Some(cell) = app.hit(x, y)
+    {
+        activate(app, cell);
+    }
+}
+
+fn activate(app: &mut Launcher, cell: CellRef) {
+    if app.sel == Some(cell) {
+        app.launch();
+    } else {
+        app.select(cell);
     }
 }
 
 /// 一节的网格：外层容器定高，格子全部按自己算的矩形绝对定位。
 fn grid_cells(ui: &mut Ui<'_>, c: &Colors, app: &Launcher, section: usize, grid: &Grid, top: f32) {
-    let Some(data) = app.store.get(section) else {
-        return;
-    };
-    let height = grid.height(data.items.len());
+    let slots = app.store.slots_len(section);
+    let height = grid.height(slots);
     ui.container(Style::column().w_fill().h(height))
         .children(|ui| {
-            for (slot, item) in data.items.iter().enumerate() {
+            for slot in 0..slots {
                 let rect = grid.cell_rect(slot, top);
                 let cell = CellRef { section, slot };
+                let item = app.store.at(section, slot);
+                let icon = item.and_then(|item| app.icon_of(item));
                 cell_view(
                     ui,
                     c,
-                    item,
-                    rect,
-                    grid.m,
-                    app.sel == Some(cell),
-                    app.hover == Some(cell),
+                    CellDraw {
+                        item,
+                        icon: icon.as_ref(),
+                        rect,
+                        m: grid.m,
+                        selected: app.sel == Some(cell),
+                        hovered: app.hover == Some(cell),
+                    },
                 );
             }
         });
 }
 
-fn cell_view(
-    ui: &mut Ui<'_>,
-    c: &Colors,
-    item: &Item,
+/// 画一格要的东西。
+struct CellDraw<'a> {
+    item: Option<&'a AppItem>,
+    icon: Option<&'a Bitmap>,
     rect: Rect,
     m: Metrics,
     selected: bool,
     hovered: bool,
-) {
+}
+
+/// 一格：图标（或占位）+ 最多两行名字。空白格只剩背景，照样能被选中、能被投放。
+fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) {
+    let CellDraw {
+        item,
+        icon,
+        rect,
+        m,
+        selected,
+        hovered,
+    } = cell;
     let background = if selected {
         c.accent.alpha(0.20)
     } else if hovered {
@@ -512,23 +593,39 @@ fn cell_view(
             .rounded(8.0),
     )
     .children(|ui| {
+        let Some(item) = item else {
+            return;
+        };
         ui.container(
             Style::column()
                 .size(m.icon, m.icon)
                 .items_center()
-                .justify_center()
-                .bg(hue_color(item.hue))
-                .rounded(m.icon * 0.24),
+                .justify_center(),
         )
-        .children(|ui| {
-            let initial = item.name.chars().next().unwrap_or('?');
-            ui.text(format_args!("{initial}"))
-                .text_size(m.icon * 0.42)
-                .text_color(Color::hex(0xffffff));
+        .children(|ui| match icon {
+            Some(bitmap) => {
+                ui.image(bitmap).size(m.icon, m.icon);
+            }
+            None => {
+                ui.container(
+                    Style::column()
+                        .size(m.icon, m.icon)
+                        .items_center()
+                        .justify_center()
+                        .bg(placeholder_color(&item.name))
+                        .rounded(m.icon * 0.24),
+                )
+                .children(|ui| {
+                    let initial = item.name.chars().next().unwrap_or('?');
+                    ui.text(format_args!("{initial}"))
+                        .text_size(m.icon * 0.42)
+                        .text_color(Color::hex(0xffffff));
+                });
+            }
         });
         ui.container(Style::row().w(rect.w - 12.0).mt(CELL_GAP).justify_center())
             .children(|ui| {
-                ui.text(item.name)
+                ui.text(item.name.as_str())
                     .text_size(m.font)
                     .line_clamp(2)
                     .text_align(Align::Center)
@@ -551,7 +648,7 @@ fn hairline(ui: &mut Ui<'_>, c: &Colors, y: f32) {
 fn header(
     ui: &mut Ui<'_>,
     c: &Colors,
-    section: &Section,
+    category: &Category,
     index: usize,
     total: usize,
     y: f32,
@@ -571,8 +668,10 @@ fn header(
     }
     ui.container(style).children(|ui| {
         ui.row().gap(8.0).items_center().children(|ui| {
-            ui.text(section.name).text_size(13.0).text_color(c.fg);
-            ui.text(format_args!("{}", section.items.len()))
+            ui.text(category.name.as_str())
+                .text_size(13.0)
+                .text_color(c.fg);
+            ui.text(format_args!("{}", category.slots.len()))
                 .text_size(11.0)
                 .text_color(c.muted_fg);
         });
@@ -619,6 +718,16 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>) {
     }
 }
 
+/// 占位图标的颜色：同一个名字总是同一个颜色，换个地方看到也认得出。
+fn placeholder_color(name: &str) -> Color {
+    let mut hash: u32 = 2166136261;
+    for byte in name.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16777619);
+    }
+    hue_color((hash % 360) as f32)
+}
+
 fn hue_color(hue: f32) -> Color {
     let h = hue.rem_euclid(360.0) / 60.0;
     let (s, v) = (0.42, 0.78);
@@ -644,10 +753,29 @@ fn hue_color(hue: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Category;
     use cpui_test::{Harness, Role, Setup};
 
     fn harness() -> Harness<Launcher> {
         Harness::with(Setup::new().size(920, 640), Launcher::demo())
+    }
+
+    /// 一页五个槽位，中间两格是空白：`[a, null, null, b, c]`。
+    fn store_with_blanks() -> Store {
+        let mut store = Store::demo();
+        store.categories.clear();
+        store.categories.push(Category {
+            guid: String::from("p1"),
+            name: String::from("第一页"),
+            slots: vec![
+                Some(String::from("demo-0-0")),
+                None,
+                None,
+                Some(String::from("demo-0-1")),
+                Some(String::from("demo-0-2")),
+            ],
+        });
+        store
     }
 
     #[test]
@@ -704,11 +832,62 @@ mod tests {
         h.shortcut(Shortcut::parse("3").expect("3"));
         assert_eq!(h.app.section, 2);
     }
+
+    #[test]
+    fn blank_slots_take_room_and_still_hit() {
+        let mut h = Harness::with(
+            Setup::new().size(920, 640),
+            Launcher::with_store(store_with_blanks()),
+        );
+        h.frame();
+        // 空白格是位置：5 个槽位就是 5 个格子，后面的条目不往前挤。
+        assert_eq!(h.app.store.slots_len(0), 5);
+        assert!(h.app.store.at(0, 1).is_none(), "空槽没有条目");
+        assert!(h.app.store.at(0, 2).is_none(), "空槽没有条目");
+        assert!(h.app.store.at(0, 3).is_some());
+        let grid = Grid::new(h.app.win.0, h.app.sizes);
+        assert!(grid.cell_rect(3, 0.0).x > grid.cell_rect(2, 0.0).x);
+
+        // 点空白格：选中，但不启动，状态说它是空的。
+        let rect = grid.cell_rect(1, 0.0);
+        let y = TOP_BAR_H + SECTION_HEAD_H + rect.y + 10.0;
+        h.click_at((rect.x + 10.0, y));
+        assert_eq!(h.app.sel, Some(CellRef { section: 0, slot: 1 }));
+        assert!(h.app.status.contains("空的"), "{}", h.app.status);
+    }
+
+    #[test]
+    fn a_second_click_launches_the_selected_item() {
+        let mut h = harness();
+        h.frame();
+        let grid = Grid::new(h.app.win.0, h.app.sizes);
+        let rect = grid.cell_rect(0, 0.0);
+        let x = rect.x + 10.0;
+        let y = TOP_BAR_H + SECTION_HEAD_H + rect.y + 10.0;
+
+        h.click_at((x, y));
+        assert_eq!(h.app.sel, Some(CellRef { section: 0, slot: 0 }));
+        assert!(h.app.status.contains("已选"), "{}", h.app.status);
+
+        // 演示数据没有路径：启动会停下来说清楚，不会真起进程。
+        h.click_at((x, y));
+        assert!(h.app.status.contains("没有路径"), "{}", h.app.status);
+    }
+
+    #[test]
+    fn enter_launches_the_selection() {
+        let mut h = harness();
+        h.frame();
+        h.key(Key::Down);
+        h.key(Key::Enter);
+        assert!(h.app.status.contains("没有路径"), "{}", h.app.status);
+    }
 }
 
 #[cfg(test)]
 mod snapshots {
     use super::*;
+    use crate::store::Category;
     use cpui_test::{Harness, Role, Setup};
 
     fn harness() -> Harness<Launcher> {
@@ -735,5 +914,26 @@ mod snapshots {
         h.scroll_at((400.0, 400.0), 0.0, 500.0);
         h.frame();
         h.assert_snapshot("scroll-sticky");
+    }
+
+    /// 空白格在界面上就是空位：网格不缩、后面的格子不往前挤。
+    #[test]
+    fn blank_slots_layout() {
+        let mut store = Store::demo();
+        store.categories.clear();
+        store.categories.push(Category {
+            guid: String::from("p1"),
+            name: String::from("第一页"),
+            slots: vec![
+                Some(String::from("demo-0-0")),
+                None,
+                None,
+                Some(String::from("demo-0-1")),
+                Some(String::from("demo-0-2")),
+            ],
+        });
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        h.assert_snapshot("blank-slots");
     }
 }

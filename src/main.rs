@@ -5,7 +5,10 @@
 
 mod app;
 mod grid;
-mod model;
+mod icons;
+mod launch;
+mod platform;
+mod store;
 
 use app::Launcher;
 
@@ -13,5 +16,9 @@ fn main() -> Result<(), cpui::Error> {
     let options = cpui::Options::new("Rust Launcher")
         .size(920.0, 640.0)
         .min_size(640.0, 420.0);
-    cpui::run(options, Launcher::demo())
+    // `--demo`：用演示数据开窗，不读真实数据文件（截图与手工验证用）。
+    if std::env::args().any(|arg| arg == "--demo") {
+        return cpui::run(options, Launcher::demo());
+    }
+    cpui::run(options, Launcher::open())
 }

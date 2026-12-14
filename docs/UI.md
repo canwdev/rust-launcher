@@ -1,7 +1,7 @@
 # 界面
 
 窗口由 Rust 直接绘制（CPUI，立即模式 + CPU 光栅化），没有 WebView、HTML 或前端构建。
-本文记两种布局的几何与硬规则；选型依据见 [`MVP.md`](MVP.md)，数据格式见 [`DATA.md`](DATA.md)（M1 起）。
+本文记两种布局的几何与硬规则；选型依据见 [`MVP.md`](MVP.md)，数据格式见 [`DATA.md`](DATA.md)。
 
 ## 两种布局
 
@@ -41,8 +41,7 @@
 
 1. **几何自己算**。`cell_rect(slot, top)` 与 `slot_at(x, y, slots)` 是唯一的真相；绘制和命中都用它，
    不从控件反读 bounds。新造的元素 `Bounds()` 是零，读它只会得到上一帧的位置。
-2. **格子的键是槽位下标**。空白也是槽位（目前的演示数据没有空白；M1 接上 mygo 数据后
-   `slots` 里的 `null` 就是空白格），重排时留下的格子不换身份。
+2. **格子的键是槽位下标**。空白也是槽位（`slots` 里的 `null` 就是空白格），重排时留下的格子不换身份。
 3. **状态住在 `Launcher` 上**。选中、悬停、滚动偏移、当前节、搜索词都是字段；立即模式里
    `ui()` 每次输入重跑，状态不能放在临时变量或控件里。
 4. **结构变了才换数据**。悬停/选中只改 `Option<CellRef>`；页面增删才动 `store`。
@@ -79,7 +78,7 @@ stick  = clamp(screen, 50, max(50, screen + 本节高 - 38))
 | `Ctrl+L` | 切换分页 / 长卷 |
 | `1~9` | 分页切页；长卷跳到第 n 节 |
 | 方向键 | 在网格里移动选中 |
-| `Enter` | 启动选中项（M1 接 `ShellExecuteEx`） |
+| `Enter` | 启动选中项（`ShellExecuteExW`，勾选管理员则弹 UAC） |
 
 搜索、`Tab`、`PgUp/PgDn` 在 M3 补。
 
@@ -87,6 +86,9 @@ stick  = clamp(screen, 50, max(50, screen + 本节高 - 38))
 
 `cargo test` 跑无头测试（cpui-test）：不开窗口，按角色/文字找控件，也能点坐标、滚轮、按键。
 
-- 行为：起始布局、按钮切换、`Ctrl+L`、点页签跳节、吸顶命中、数字跳节。
-- 快照：`tests/snapshots/windows/{scroll,scroll-sticky,paged}.png`。改界面后用
+- 行为：起始布局、按钮切换、`Ctrl+L`、点页签跳节、吸顶命中、数字跳节、空白格占位与命中、
+  二次点击启动、回车启动。
+- 快照：`tests/snapshots/windows/{scroll,scroll-sticky,paged,blank-slots}.png`。改界面后用
   `CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots` 重录；文字按系统渲染，换系统要各自录一份。
+- 图标没抽好时画名字首字的彩色占位方块（同一个名字同一种颜色）；抽好后在后台线程回传位图，
+  由 `Waker` 唤醒重画。测试与 `--demo` 不起图标线程，只画占位。
