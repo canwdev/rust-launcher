@@ -8,10 +8,10 @@
 
 `README.md` 面向用户，选型、计划、现状与交接见 [`docs/MVP.md`](docs/MVP.md)，界面规则见 [`docs/UI.md`](docs/UI.md)，数据规则见 [`docs/DATA.md`](docs/DATA.md)。
 
-当前是 M3 完成：M1 的真实数据、后台图标抽取、启动已做真窗口/平台测试；M2 的拖入、空白格投放、
-拖动换位、右键增删改、页面管理与自动落盘代码完成；M3 搜索改为顶栏常驻输入框并直接复用卷轴布局，
-方向键/回车、`PgUp/PgDn`、`Tab` 已接上。资源管理器真实 OLE 拖放、UAC 弹窗与共用数据文件待手工验收；
-桌面集成（M4）、主题（M5）未开始。
+当前是 MVP（M0–M5）代码完成：布局与几何、真实数据读写、图标抽取、启动、拖放与右键增删改、
+顶栏搜索复用卷轴、`Tab`/`PgUp`/`PgDn`、单实例/全局快捷键/托盘/关闭到托盘/窗口位置、主题与空状态/
+错误提示均已落地。真窗口已测首帧/内存/空闲、单实例与关闭到托盘；资源管理器真实 OLE 拖放、UAC 弹窗、
+共用数据文件、中文输入法与全局热键实按待手工验收。
 
 ## 语言
 
@@ -34,9 +34,9 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 `.winc/run.json` 里的 dev / build 两个配置就是前两条，命令转发到 `scripts/`，别在两处各写一份构建步骤。
 自动重启没有内置：`cargo install cargo-watch` 后用 `cargo watch -x run`。
 
-- 依赖：`cpui`（固定 `=0.3.0`）、`serde` + `serde_json`，仅 Windows 的 `windows-sys 0.61`（图标、`.lnk`、
-  `ShellExecuteExW`）；`cpui-desktop`（单实例、托盘、全局快捷键）在 M4 接入，别提前加。
-- 单 crate，模块见目录结构，全量编译约 2 秒；拆 crate 等到编译超过 30 秒再说。
+- 依赖：`cpui`（固定 `=0.3.0`）、`cpui-desktop`（固定 `=0.3.0`，单实例、托盘、全局快捷键）、
+  `serde` + `serde_json`，仅 Windows 的 `windows-sys 0.61`（图标、`.lnk`、`ShellExecuteExW`）。
+- 单 crate，模块见目录结构；拆 crate 等到编译超过 30 秒再说。
 
 ## 界面
 
@@ -60,6 +60,7 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 读写与 mygo 同构的 `go-launcher-data.json`（`version` / `apps` / `categories` / `settings`，
 `slots` 里的 `null` 是空白格），新页面统一叫「新页面」不带序号；规则与兼容策略见 [`docs/DATA.md`](docs/DATA.md)。
 数据目录是 `<基准>/mygo-launcher-data/`，基准取 `RUST_LAUNCHER_DATA_HOME` → exe 目录 → 当前目录。
+启动器偏好（窗口位置/大小/最大化、主题）另存同目录的 `rust-launcher-state.json`，不写进 mygo 数据文件。
 坏文件先改名成 `.corrupt-<时间戳>` 留底再以默认数据启动；保存先写 `.tmp` 再 `rename`。
 界面上任何"新建/删除"都改内存里的 `store`，由 store 统一落盘（`Launcher::persist`；`--demo` 与测试默认
 不落盘），不各自写文件；动作先收集到 `Action`，布局后统一应用。
@@ -68,9 +69,10 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 ## 测试
 
 - 行为测试用 `cpui-test` 的 `Harness`：不开窗口，按角色/文字找控件，也能 `click_at`、`scroll_at`、`key`。
-- 46 个用例：22 个界面行为 + 4 张快照 + 3 个图标缓存 + 5 个启动计划 + 10 个数据读写 + 2 个 Windows 平台
-  （真抽 `shell32.dll` 图标、真 `ShellExecuteExW` 启动）。**吸顶、命中、跳转三者是一组**，改其中任何
-  一个都要重跑。搜索是卷轴视图的过滤层，改 `view_cells` / `frame_sections` 也要重跑命中与右键测试。
+- 54 个用例：26 个界面行为 + 4 张快照 + 3 个图标缓存 + 5 个启动计划 + 10 个数据读写 + 2 个偏好 +
+  2 个桌面集成 + 2 个 Windows 平台（真抽 `shell32.dll` 图标、真 `ShellExecuteExW` 启动）。
+  **吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。搜索是卷轴视图的过滤层，改 `view_cells` /
+  `frame_sections` 也要重跑命中与右键测试。
 - 快照按系统各存一份（`tests/snapshots/windows/`）：`scroll`、`scroll-sticky`、`paged`、`blank-slots`；
   只比像素，不比抗锯齿差异，换系统要重录。
 - 改界面后先看 `.new.png` / `.diff.png` 再重录（`CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots`）；
@@ -96,6 +98,8 @@ src/store.rs     数据：mygo 同构 JSON 的读写、坏文件留底、路径�
 src/icons.rs     图标：LRU 位图缓存（按路径+修改时间）与后台线程
 src/launch.rs    启动：条目 → 目标/参数/目录/提权
 src/platform/    Win32 集中处（windows.rs），非 Windows 走 other.rs 桩
+src/desktop.rs   单实例、全局快捷键、托盘、内置图标、窗口选项
+src/prefs.rs     启动器偏好：窗口位置/大小/最大化与主题
 scripts/         dev.cmd / build.cmd（.winc/run.json 调用它们）
 .winc/run.json   dev 与 build 两个运行配置
 docs/MVP.md      选型、里程碑、现状与交接

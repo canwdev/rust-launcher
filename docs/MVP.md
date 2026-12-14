@@ -1,6 +1,6 @@
 # Rust Launcher · 计划与交接
 
-状态：M1 真窗口已测（UAC 弹窗待手验），M2 代码完成（真窗口拖放待手验），M3 已完成。日期：2026-12-14。
+状态：M0–M5 代码完成，MVP 收尾；真窗口已测首帧/内存/空闲/图标/启动/单实例/关闭到托盘，其余手工验收见下表。日期：2026-12-14。
 
 ## 结论
 
@@ -9,6 +9,7 @@
 | 界面框架 | **CPUI 0.3**（`cpui = "=0.3.0"`，CPU 光栅化、立即模式），不要换成 gpui / iced / egui |
 | 布局 | **分页 / 卷轴**两种，同一份数据；卷轴默认，每节「页签 + 网格」纵向相连，页签吸顶 |
 | 搜索 | **顶栏常驻输入框**，输入即用卷轴布局按节过滤结果（不另做浮层），复用格子的点击/右键/键盘 |
+| 桌面集成 | `cpui-desktop`：单实例、`Ctrl+Shift+Space` 全局快捷键、托盘、关闭到托盘；偏好另存 `rust-launcher-state.json` |
 | 架构 | **mygo 0.x 的写法 + mygo 1.0 的纪律**：`ui()` 每次输入重跑，但几何、状态、缓存按硬规则办 |
 | 后续界面风格 | 参考 `D:\Projects\test\Winc\`（CPUI + 自绘控件），先读其界面与主题实现 |
 | 数据 | 与 mygo 同构的 `go-launcher-data.json`，字段与规则见 [`DATA.md`](DATA.md) |
@@ -33,6 +34,8 @@ GPUI（Argus 路线）空窗 52 MB（大窗 138 MB）、2.0 ms/帧、依赖树 9
 10. 搜索是同一套卷轴视图的过滤视图：`view_cells` / `frame_sections` 把显示位置映射回原来的 `CellRef`，
     点击、右键、编辑、删除仍落到真实槽位；清空搜索回到原来的分页或卷轴布局。
 11. 顶栏不写解释性文案（不显示品牌、节数项数、「切到…布局」之类）；控件自解释，操作结果只在需要时出现。
+12. 启动器偏好（窗口位置/大小/最大化、主题）另存 `rust-launcher-state.json`，不写入 mygo 的 `go-launcher-data.json`；
+    `mygo` 数据文件里的 `background_on_close` / `always_on_top` 只由设置对话框改并随主数据保存。
 
 ## 里程碑
 
@@ -42,8 +45,8 @@ GPUI（Argus 路线）空窗 52 MB（大窗 138 MB）、2.0 ms/帧、依赖树 9
 | M1 | `store`（JSON 读写/坏文件留底/原子保存）、图标 LRU + 后台抽取、`ShellExecuteExW` / `.lnk` / UAC、`--demo` | **真窗口已测；UAC 弹窗待手验** |
 | M2 | OLE 拖入、落点、空白格投放、拖动换位、右键增删改，写侧接界面 | **代码完成；真窗口拖放待手验** |
 | M3 | 顶栏输入框 + 卷轴结果复用（名称/路径过滤、方向键、回车）；`PgUp/PgDn`、`Tab` | 已完成 |
-| M4 | 单实例、全局快捷键、托盘、关闭到托盘、窗口位置 | 未开始 |
-| M5 | 主题（浅/深/跟随）、空状态、错误提示、文档定稿 | 未开始 |
+| M4 | 单实例、全局快捷键、托盘、关闭到托盘、窗口位置 | 已完成（真窗口验了单实例与关闭到托盘） |
+| M5 | 主题（浅/深/跟随）、空状态、错误提示、文档定稿 | 已完成 |
 
 P0 范围仍是 9 项：主窗口、三档网格、mygo JSON 数据、添加（拖入/图标/空槽）、启动、搜索、页面管理、
 窗口行为（托盘/热键/单实例）、卷轴。以下先不做：计时与停止进程、特殊条目（回收站/此电脑等）、
@@ -56,16 +59,18 @@ P0 范围仍是 9 项：主窗口、三档网格、mygo JSON 数据、添加（�
 
 ## 现状
 
-- 无头测试：`cargo test` **46 个用例全部通过**（22 个界面行为 + 4 张快照 + 3 个图标 + 5 个启动 +
-  10 个数据 + 2 个 Windows 平台）。平台用例真的抽 `shell32.dll` 的图标、真的用 `ShellExecuteExW`
-  启动一次 `cmd /c exit 0`。
+- 无头测试：`cargo test` **54 个用例全部通过**（26 个界面行为 + 4 张快照 + 3 个图标 + 5 个启动 +
+  10 个数据 + 2 个偏好 + 2 个桌面 + 2 个 Windows 平台）。平台用例真的抽 `shell32.dll` 的图标、
+  真的用 `ShellExecuteExW` 启动一次 `cmd /c exit 0`。
 - `cargo clippy --all-targets` 无警告；`cargo build --release` 通过；`scripts\build.cmd` 产物
-  `build\rust-launcher.exe` 为 **5,377,024 字节**。
+  `build\rust-launcher.exe` 为 **5,642,752 字节**。
 - 快照在 `tests/snapshots/windows/`：`scroll.png`、`scroll-sticky.png`、`paged.png`、`blank-slots.png`。
 - 真窗口（release）已测：`--demo` 出窗 139–150 ms（CPUI trace：首帧 47 ms / 出窗 70 ms），常驻
   **19.9 MB**（启动 1 秒时 26.8 MB，之后收回），空闲 5 秒 CPU 0 ms；真实数据 5 页 × 75 项（11 个
   去重图标，375 槽位）常驻 **22.7 MB**（1 秒时 29.6 MB），空闲 5 秒 CPU 0 ms，读取不产生留底文件。
-- 仓库：`master`，M1 提交 `85baa2d`；M2/M3 搜索与文档改动未提交、未推送。
+- 真窗口（release）另测：单实例第二次启动立即退出且把已有窗口叫到前面；关闭主窗口后进程留在托盘、
+  主窗口 `IsWindowVisible=false` 且写入 `rust-launcher-state.json`，再次启动把窗口恢复可见。
+- 仓库：`master`，M1 提交 `85baa2d`，M2/M3 提交 `77f97f7` / `ef600e8`；M4/M5 与文档改动未推送。
 
 代码结构：
 
@@ -77,6 +82,8 @@ src/store.rs     数据：mygo 同构 JSON、坏文件留底、路径解析
 src/icons.rs     图标：LRU 位图缓存 + 后台线程
 src/launch.rs    启动计划：目标 / 参数 / 工作目录 / 提权
 src/platform/    Win32 集中处（windows.rs），非 Windows 走 other.rs 桩
+src/desktop.rs   桌面集成：单实例、全局快捷键、托盘、内置图标、窗口选项
+src/prefs.rs     启动器偏好：窗口位置/大小/最大化与主题（rust-launcher-state.json）
 docs/MVP.md      本文：结论、规则、里程碑、现状与交接
 docs/UI.md       布局、几何、吸顶、键盘、测试
 docs/DATA.md     数据位置、字段、读写规则与兼容策略
@@ -85,6 +92,7 @@ docs/DATA.md     数据位置、字段、读写规则与兼容策略
 数据目录：`<基准>\mygo-launcher-data\go-launcher-data.json`，基准依次取 `RUST_LAUNCHER_DATA_HOME` →
 exe 所在目录 → 当前目录。坏文件改名 `.corrupt-<时间戳>` 留底后以默认数据启动；保存先写 `.tmp` 再 `rename`。
 `--demo` 用演示数据开窗，不读数据文件、不起图标线程。与 mygo **不要同时打开**同一份数据文件。
+启动器自己的窗口位置/大小/最大化与主题另存同目录的 `rust-launcher-state.json`，不修改 mygo 数据格式。
 
 ## 还没验的
 
@@ -94,12 +102,13 @@ exe 所在目录 → 当前目录。坏文件改名 `.corrupt-<时间戳>` 留�
 | 与 mygo 共用数据文件 | 两边同时改会互相覆盖，先复制数据 | 手工真窗口验收 |
 | 从资源管理器真实拖入（OLE） | 界面接的是 CPUI `dropped_files` / `files_hovering`；无头测试注入了落点与文件，真 OLE 鼠标拖放未做 | 手工真窗口验收 |
 | 中文输入法 | 搜索框与对话框输入框都走 CPUI 的 IME，还未真机试 | 手工真窗口验收 |
-| 自绘标题栏 / Mica 材质 | 仍用系统标题栏；主题与材质属 M5 | M5 |
+| 全局热键实际按键 | 已注册 `Ctrl+Shift+Space` 并有错误兜底，未在真桌面手动按一次 | 手工真窗口验收 |
+| 自绘标题栏 / Mica 材质 | 保持系统标题栏；材质强化不在 MVP 范围 | 后续 |
 
 ## 下一步
 
-M3 已完成，后续按 M4（单实例、全局快捷键、托盘、关闭到托盘、窗口位置）→ M5（主题、空状态、错误提示、
-文档定稿）推进；真窗口手工验收项（资源管理器真实拖放、UAC、共用数据文件、IME）随 M4/M5 一起做。
+MVP（M0–M5）代码与文档已收尾，后续工作是手工真窗口验收（UAC、资源管理器真实 OLE 拖放、与 mygo 共用
+数据文件、中文输入法、全局热键按键），再按需要做 MVP 外的增强。
 
 ## 踩过的坑
 
@@ -123,6 +132,10 @@ M3 已完成，后续按 M4（单实例、全局快捷键、托盘、关闭到�
   搜索框 `Response::focused()` 且搜索中时走结果导航，鼠标点开后仍走普通键盘分支。
 - 搜索只换显示层：`view_cells` 存显示顺序、`frame_sections` 记它属于哪个页面，`CellRef` 仍是原始槽位，
   所以右键/编辑/删除不用为搜索写第二套逻辑。
+- 关窗口到托盘：`close_requested` 不能当场隐藏（当天没有 `AppControl`），先设 `hide_requested` 再用
+  `Waker::wake()` 叫醒 `update` 去 `app.hide_window(Window::MAIN)`；返回 `false` 才能真正留住窗口。
+- 设置的测试里改过主题要先给测试 `Theme` 也把 `motion` 设 0，否则对话框淡入要求推进时间。
+- 重启/再次打开窗口用 `desktop::window_options(&prefs)`，不要在 `ui()` 里另写一份默认窗口选项。
 
 ## 验证与参考
 

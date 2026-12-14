@@ -81,8 +81,8 @@
 | `absolute_paths` | 新文件 `true`；老文件缺键 `false` | 存盘时是否写绝对路径 |
 | `auto_time` | `false` | 自动计时（留给后续） |
 | `auto_hide` | `true` | 启动后自动隐藏（留给后续） |
-| `always_on_top` | `false` | 窗口置顶（留给后续） |
-| `background_on_close` | `true` | 关闭后留在托盘（M4 接线） |
+| `always_on_top` | `false` | 窗口置顶；设置对话框可改，启动与切换时应用 |
+| `background_on_close` | `true` | 关闭后留在托盘；设置对话框可改，界面已接线 |
 
 ## 读
 
@@ -146,6 +146,23 @@ M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、�
 `Store::icon_source` 按顺序找一个存在的路径：`icon`（用户指定）→ `link`（快捷方式）→ `path`（目标）。
 相对路径先按基准目录解析；没有扩展名的裸命令（如 `notepad`）按 `PATH` + `PATHEXT` 找。
 找不到就画占位图标，不影响启动。
+
+## 启动器偏好
+
+rust-launcher 自己的偏好另存在同一数据目录的 `rust-launcher-state.json`，不写进 mygo 的
+`go-launcher-data.json`：
+
+```json
+{
+  "window": { "x": 120.0, "y": 80.0, "width": 920.0, "height": 640.0, "maximized": false },
+  "theme": "system"
+}
+```
+
+- `window`：`x`/`y` 可为 `null`（没记过位置就居中打开）；宽高限制在 640×420 以上，异常值回到 920×640。
+- `theme`：`system` / `light` / `dark`。
+- 读不到、坏了或字段缺失都按默认值走（不写坏文件、不阻断启动）；保存同样先写 `.tmp` 再 `rename`。
+- 在关窗、隐藏到托盘、托盘退出与切换主题时保存；`--demo` 与测试默认不写盘。
 
 ## 与 mygo 共用数据
 

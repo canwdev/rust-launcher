@@ -5,21 +5,26 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use cpui::{
-    Align, App, Bitmap, Color, FileDialog, IconName, Key, Rect, Response, Shortcut, Style, Ui,
+    Align, App, AppControl, Bitmap, Color, FileDialog, IconName, Key, Rect, Response, Shortcut,
+    Style, Ui, Waker, Window,
 };
+use cpui_desktop::TrayEvent;
 
+use crate::desktop::{self, DesktopState};
 use crate::grid::{
     CELL_GAP, Grid, IconSize, Metrics, PAD_BOTTOM, PAD_TOP, SECTION_GAP, SECTION_HEAD_H, TABS_H,
     TOP_BAR_H,
 };
 use crate::icons::Icons;
 use crate::launch;
+use crate::prefs::{Prefs, ThemePref};
 use crate::store::{self, AppItem, Store};
 
 const DIALOG_EDIT: &str = "item-edit";
 const DIALOG_RENAME: &str = "rename";
 const DIALOG_CONFIRM: &str = "confirm-remove";
 const DIALOG_ADD_FILES: &str = "add-files";
+const DIALOG_SETTINGS: &str = "settings";
 
 /// 分页：顶部页签 + 单页网格。
 /// 卷轴：所有页纵向连成一条，页签吸顶，内容仍是网格。
@@ -199,6 +204,25 @@ pub struct Launcher {
     rename: Option<RenameState>,
     /// 等着确认的删除。
     confirm: Option<Confirm>,
+    /// 桌面集成：单实例、全局热键、托盘。
+    desktop: DesktopState,
+    /// 自己的偏好（窗口位置、主题），与 mygo 数据文件分开存。
+    prefs: Prefs,
+    /// 上一次真正发给 CPUI 的主题 / 置顶设置。
+    applied_theme: Option<ThemePref>,
+    applied_always_on_top: Option<bool>,
+    /// `App::update` 拿到的唤醒器，关闭到托盘时用它叫醒窗口去隐藏。
+    waker: Option<Waker>,
+    /// 用户关窗口时先藏起来而不是退出。
+    hide_requested: bool,
+    summon_requested: bool,
+    toggle_requested: bool,
+    /// 托盘或热键可以把窗口叫回来。
+    background_ready: bool,
+    /// 下一次画界面时把焦点放进搜索框。
+    focus_search: bool,
+    /// 一次性错误提示（toast），报完就清。
+    toast: Option<String>,
     pub status: String,
 }
 
@@ -208,16 +232,24 @@ impl Launcher {
         Launcher::with_store(Store::demo())
     }
 
-    /// 读真实数据；坏文件留底的话，启动后状态栏上说明一句。
-    pub fn open() -> Launcher {
+    /// 读真实数据与偏好；坏文件留底的话，启动后状态栏与提示上说明一句。
+    pub fn open_with(prefs: Prefs) -> Launcher {
         let loaded = Store::open(&store::data_base());
         let mut launcher = Launcher::with_store(loaded.store);
         if let Some(note) = loaded.note {
-            launcher.status = note;
+            launcher.status = note.clone();
+            launcher.toast = Some(note);
         }
+        launcher.prefs = prefs;
         launcher.prefetch = true;
         launcher.persist = true;
         launcher
+    }
+
+    /// 接上桌面集成（`main` 在单实例与热键就绪后调用）；`--demo` 也走这里但不写盘。
+    pub fn attach_desktop(&mut self, prefs: Prefs, desktop: DesktopState) {
+        self.prefs = prefs;
+        self.desktop = desktop;
     }
 
     pub fn with_store(store: Store) -> Launcher {
@@ -249,21 +281,70 @@ impl Launcher {
             edit: None,
             rename: None,
             confirm: None,
+            desktop: DesktopState::headless(),
+            prefs: Prefs::default(),
+            applied_theme: None,
+            applied_always_on_top: None,
+            waker: None,
+            hide_requested: false,
+            summon_requested: false,
+            toggle_requested: false,
+            background_ready: false,
+            focus_search: false,
+            toast: None,
             status: String::new(),
         }
     }
 
-    /// 改完数据后写盘；写不进去也只在状态栏说一句，界面照常跑。
+    /// 改完数据后写盘；写不进去在状态栏与提示上说明，界面照常跑。
     fn persist_status(&mut self, status: String) {
-        let status = if self.persist {
-            match self.store.save() {
-                Ok(_) => status,
-                Err(reason) => format!("{status}；保存失败：{reason}"),
-            }
-        } else {
-            status
-        };
+        if self.persist
+            && let Err(reason) = self.store.save()
+        {
+            self.report_error(format!("{status}；保存失败：{reason}"));
+            return;
+        }
         self.status = status;
+    }
+
+    /// 设置开关这类不需要状态文案的保存；出错才报。
+    fn save_store_quiet(&mut self) {
+        if self.persist
+            && let Err(reason) = self.store.save()
+        {
+            self.report_error(format!("保存失败：{reason}"));
+        }
+    }
+
+    fn save_prefs(&mut self) {
+        if self.persist
+            && let Err(reason) = self.prefs.save(&self.store.base)
+        {
+            self.report_error(format!("保存设置失败：{reason}"));
+        }
+    }
+
+    /// 报错：状态栏与一次性 toast 都显示，测试也能读到 `status`。
+    fn report_error(&mut self, message: String) {
+        self.toast = Some(message.clone());
+        self.status = message;
+    }
+
+    /// 每帧把窗口的位置/大小/最大化收进偏好，退出或收起时再落盘。
+    fn remember_window(&mut self, ui: &Ui) {
+        let (width, height) = ui.window_size();
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.prefs.window.width = width;
+            self.prefs.window.height = height;
+        }
+        if let Some((x, y)) = ui.window_position()
+            && x.is_finite()
+            && y.is_finite()
+        {
+            self.prefs.window.x = Some(x);
+            self.prefs.window.y = Some(y);
+        }
+        self.prefs.window.maximized = ui.window_maximized();
     }
 
     /// 结构变了以后把选中与当前页收回到有效范围。
@@ -518,10 +599,10 @@ impl Launcher {
             return;
         };
         let name = item.name.clone();
-        self.status = match launch::start(&self.store, item) {
-            Ok(()) => format!("已启动 {name}"),
-            Err(reason) => format!("{name} 启动不了：{reason}"),
-        };
+        match launch::start(&self.store, item) {
+            Ok(()) => self.status = format!("已启动 {name}"),
+            Err(reason) => self.report_error(format!("{name} 启动不了：{reason}")),
+        }
     }
 
     fn item_at(&self, cell: CellRef) -> Option<&AppItem> {
@@ -750,6 +831,75 @@ fn sticky_y(top: f32, bottom: f32, floor: f32) -> f32 {
 }
 
 impl App for Launcher {
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.save_prefs();
+        if self.store.settings.background_on_close
+            && (self.background_ready || self.desktop.can_background())
+            && self.waker.is_some()
+        {
+            self.hide_requested = true;
+            if let Some(waker) = self.waker.clone() {
+                waker.wake();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        let waker = app.waker();
+        self.waker = Some(waker.clone());
+        let events = self.desktop.poll(waker);
+        self.background_ready = events.background_ready;
+        for args in events.activations {
+            let paths: Vec<PathBuf> = args.into_iter().filter(|path| path.exists()).collect();
+            if !paths.is_empty() {
+                self.add_files_at_current(paths);
+            }
+            self.summon_requested = true;
+        }
+        for event in events.tray_events {
+            match event {
+                TrayEvent::Clicked => self.summon_requested = true,
+                TrayEvent::Menu(id) if id == "open" => self.summon_requested = true,
+                TrayEvent::Menu(id) if id == "quit" => {
+                    self.save_prefs();
+                    app.quit();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if events.hotkey_pressed {
+            self.toggle_requested = true;
+        }
+        if self.hide_requested {
+            self.hide_requested = false;
+            self.save_prefs();
+            app.hide_window(Window::MAIN);
+            return;
+        }
+        if self.summon_requested {
+            self.summon_requested = false;
+            self.show_main(app);
+        }
+        if self.toggle_requested {
+            self.toggle_requested = false;
+            if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
+                self.save_prefs();
+                app.hide_window(Window::MAIN);
+            } else {
+                self.show_main(app);
+            }
+        }
+        if app.windows().is_empty() {
+            self.save_prefs();
+            if !self.store.settings.background_on_close || !self.background_ready {
+                app.quit();
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if self.prefetch {
             self.prefetch = false;
@@ -763,6 +913,17 @@ impl App for Launcher {
             self.icons.start(waker, paths);
         }
         self.icons.drain();
+        if let Some(message) = self.toast.take() {
+            ui.toast(message).danger();
+        }
+        if self.applied_theme != Some(self.prefs.theme) {
+            self.applied_theme = Some(self.prefs.theme);
+            ui.set_appearance(self.prefs.theme.appearance());
+        }
+        if self.applied_always_on_top != Some(self.store.settings.always_on_top) {
+            self.applied_always_on_top = Some(self.store.settings.always_on_top);
+            ui.set_always_on_top(self.store.settings.always_on_top);
+        }
 
         // 文件对话框与资源管理器拖入的文件都在第一遍输入里到：先收下，再画新数据。
         let picked = ui
@@ -779,6 +940,7 @@ impl App for Launcher {
 
         self.fix_selection();
         self.win = ui.window_size();
+        self.remember_window(ui);
         self.update_content_top();
         let c = colors(ui);
         self.update_hover(ui);
@@ -786,7 +948,12 @@ impl App for Launcher {
         let mut actions = Vec::new();
         let mut search_response = None;
         ui.column().fill().children(|ui| {
-            search_response = Some(top_bar(self, ui, &c, &mut actions));
+            let search = top_bar(self, ui, &c, &mut actions);
+            search_response = Some(search);
+            if self.focus_search {
+                self.focus_search = false;
+                ui.focus(&search);
+            }
             hairline(ui, &c, TOP_BAR_H - 1.0);
             if self.effective_scroll() {
                 scroll_view(self, ui, &c, &mut actions);
@@ -814,6 +981,15 @@ impl App for Launcher {
 }
 
 impl Launcher {
+    fn show_main(&mut self, app: &mut AppControl<'_>) {
+        if app.windows().contains(&Window::MAIN) {
+            app.focus_window(Window::MAIN);
+        } else {
+            app.open_window(Window::MAIN, desktop::window_options(&self.prefs));
+        }
+        self.focus_search = true;
+    }
+
     fn drop_cell(&mut self, from: DragCell, to: CellRef, after: bool) {
         if from.section == to.section {
             let raw_at = to.slot + usize::from(after);
@@ -1082,6 +1258,61 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     }
     if app.rename.is_some() && ui.dialog_dismissed(DIALOG_RENAME) {
         app.rename = None;
+    }
+
+    let mut settings_close = false;
+    let mut theme_changed = false;
+    let mut background_changed = false;
+    let mut top_changed = false;
+    let settings_outcome = ui.dialog(DIALOG_SETTINGS).title("设置").children(|ui| {
+        if ui
+            .segmented(&mut app.prefs.theme)
+            .small()
+            .w_fill()
+            .aria_label("主题")
+            .children(|group| {
+                group.item(ThemePref::System, "跟随系统");
+                group.item(ThemePref::Light, "浅色");
+                group.item(ThemePref::Dark, "深色");
+            })
+        {
+            theme_changed = true;
+        }
+        if ui
+            .switch(
+                &mut app.store.settings.background_on_close,
+                "关闭后留在托盘",
+            )
+            .changed()
+        {
+            background_changed = true;
+        }
+        if ui
+            .switch(&mut app.store.settings.always_on_top, "窗口置顶")
+            .changed()
+        {
+            top_changed = true;
+        }
+        ui.row()
+            .w_fill()
+            .justify_end()
+            .children(|ui| ui.button("关闭").primary().clicked())
+    });
+    if settings_outcome == Some(true) {
+        settings_close = true;
+    }
+    if theme_changed {
+        app.applied_theme = None;
+        app.save_prefs();
+    }
+    if top_changed {
+        app.applied_always_on_top = None;
+    }
+    if background_changed || top_changed {
+        app.save_store_quiet();
+    }
+    if settings_close {
+        ui.close_dialog(DIALOG_SETTINGS);
     }
 
     let mut confirmed = false;
@@ -1355,6 +1586,17 @@ fn top_bar(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Ac
             {
                 add_page = true;
             }
+            let gear = ui
+                .button("设置")
+                .icon(IconName::Settings)
+                .small()
+                .ghost()
+                .icon_only()
+                .tooltip("设置")
+                .response();
+            if gear.clicked() {
+                ui.open_dialog(DIALOG_SETTINGS);
+            }
         });
     });
     if query_changed {
@@ -1444,6 +1686,25 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Acti
         .section
         .min(app.store.categories.len().saturating_sub(1));
     let cells = app.all_cells(section);
+    if cells.is_empty() {
+        app.paged_offset = 0.0;
+        app.frames.clear();
+        app.frame_sections.clear();
+        app.view_cells.clear();
+        app.page_scroll = 0.0;
+        let empty_store = app
+            .store
+            .categories
+            .iter()
+            .all(|category| category.slots.is_empty());
+        let title = if empty_store {
+            "还没有条目"
+        } else {
+            "这一页是空的"
+        };
+        ui.empty(title).icon(IconName::Folder);
+        return;
+    }
     let (_, resp) = ui.scroll().fill().children_with_response(|ui| {
         grid_cells(ui, c, app, &cells, &grid, 0.0, actions);
     });
@@ -1495,6 +1756,25 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
     app.frames = frames.clone();
     app.frame_sections = frame_sections.clone();
     app.view_cells = view_cells.clone();
+    let empty_store = app
+        .store
+        .categories
+        .iter()
+        .all(|category| category.slots.is_empty());
+    if frame_count == 0 || (!searching && empty_store) {
+        app.frames.clear();
+        app.frame_sections.clear();
+        app.view_cells.clear();
+        app.offset = 0.0;
+        app.scroll_top = false;
+        app.page_scroll = 0.0;
+        if searching {
+            ui.empty("没有匹配").icon(IconName::Search);
+        } else {
+            ui.empty("还没有条目").icon(IconName::Folder);
+        }
+        return;
+    }
 
     let win_h = app.win.1;
     let offset = app.offset;
@@ -1896,6 +2176,7 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
     if ui.is_dialog_open(DIALOG_EDIT)
         || ui.is_dialog_open(DIALOG_RENAME)
         || ui.is_dialog_open(DIALOG_CONFIRM)
+        || ui.is_dialog_open(DIALOG_SETTINGS)
     {
         return;
     }
@@ -2412,6 +2693,77 @@ mod tests {
         h.key(Key::PageUp);
         h.frame();
         assert_eq!(h.app.offset, 0.0, "PageUp 回到顶部");
+    }
+
+    #[test]
+    fn settings_dialog_switches_theme_and_toggles() {
+        let base = temp_base("settings");
+        let mut light = cpui::Theme::light();
+        light.motion = 0.0;
+        let mut dark = cpui::Theme::dark();
+        dark.motion = 0.0;
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, true));
+        h.ctx.set_themes(light, dark);
+        h.frame();
+        h.click(Role::Button, "设置");
+        h.click(Role::RadioButton, "深色");
+        assert_eq!(h.app.prefs.theme, ThemePref::Dark);
+        h.frame();
+        assert!(h.ctx.theme().is_dark(), "切到深色主题");
+        assert_eq!(Prefs::load(&base).theme, ThemePref::Dark, "主题落盘");
+
+        h.click(Role::Switch, "关闭后留在托盘");
+        assert!(!h.app.store.settings.background_on_close);
+        let reopened = Store::open(&base).store;
+        assert!(!reopened.settings.background_on_close, "设置写回数据文件");
+
+        h.click(Role::Switch, "窗口置顶");
+        assert!(h.app.store.settings.always_on_top);
+        h.click(Role::Button, "关闭");
+        h.frame();
+        assert!(h.find(Role::RadioButton, "深色").is_none(), "对话框已关闭");
+    }
+
+    #[test]
+    fn close_requested_hides_for_tray_or_lets_the_window_close() {
+        let base = temp_base("close");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, true));
+        h.frame();
+        h.app.background_ready = true;
+        h.app.waker = Some(Waker::new(|| {}));
+        assert!(
+            !h.app.close_requested(Window::MAIN),
+            "留在托盘时不关窗，先隐藏"
+        );
+        assert!(h.app.hide_requested);
+        assert!(Prefs::path(&base).exists(), "关窗前保存偏好");
+
+        h.app.hide_requested = false;
+        h.app.store.settings.background_on_close = false;
+        assert!(
+            h.app.close_requested(Window::MAIN),
+            "关掉托盘设置后正常退出"
+        );
+    }
+
+    #[test]
+    fn window_size_is_remembered_in_prefs() {
+        let base = temp_base("window");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
+        h.resize(1040, 720);
+        assert_eq!(h.app.prefs.window.width, 1040.0);
+        assert_eq!(h.app.prefs.window.height, 720.0);
+    }
+
+    #[test]
+    fn empty_data_shows_empty_state_and_search_no_match() {
+        let base = temp_base("empty");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
+        h.frame();
+        assert!(h.find(Role::Label, "还没有条目").is_some());
+        h.click(Role::TextInput, "搜索");
+        h.type_text("nope");
+        assert!(h.find(Role::Label, "没有匹配").is_some());
     }
 
     fn search_store() -> Store {

@@ -4,21 +4,37 @@
 //! 几何、命中与缓存照 mygo 1.0 的规矩自己算，不从控件反读。
 
 mod app;
+mod desktop;
 mod grid;
 mod icons;
 mod launch;
 mod platform;
+mod prefs;
 mod store;
 
 use app::Launcher;
 
 fn main() -> Result<(), cpui::Error> {
-    let options = cpui::Options::new("Rust Launcher")
-        .size(920.0, 640.0)
-        .min_size(640.0, 420.0);
+    let base = store::data_base();
+    let prefs = prefs::Prefs::load(&base);
+    // 单实例要最先占住名字：被拒绝的那次启动不该留下窗口或托盘。
+    let instance = match cpui_desktop::SingleInstance::acquire(desktop::APP_ID) {
+        Ok(cpui_desktop::Acquired::Held(instance)) => Some(instance),
+        Ok(cpui_desktop::Acquired::Forwarded) => return Ok(()),
+        Err(error) => {
+            eprintln!("rust-launcher: 单实例检查失败：{error}");
+            None
+        }
+    };
+    let shortcuts = desktop::acquire_shortcuts();
+    let options = desktop::window_options(&prefs);
     // `--demo`：用演示数据开窗，不读真实数据文件（截图与手工验证用）。
-    if std::env::args().any(|arg| arg == "--demo") {
-        return cpui::run(options, Launcher::demo());
-    }
-    cpui::run(options, Launcher::open())
+    let demo = std::env::args().any(|arg| arg == "--demo");
+    let mut launcher = if demo {
+        Launcher::demo()
+    } else {
+        Launcher::open_with(prefs.clone())
+    };
+    launcher.attach_desktop(prefs, desktop::DesktopState::new(instance, shortcuts));
+    cpui::run(options, launcher)
 }
