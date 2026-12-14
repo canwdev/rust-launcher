@@ -87,7 +87,7 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots  # 改了界面后重录参考图
 MVP（M0–M5）与 P1（M6/M7）完成，M8 的外观/可访问性/输入部分也已落地（按用户要求不做运行时长/停止
 进程与 Mica/亚克力）：两种布局、数据读写、图标抽取/自定义/更新、Shell 菜单与属性、文件夹面板、页面
 拖动整理、搜索高亮与范围开关、侧栏设置、单实例/全局快捷键/托盘、主题/深色对比与读屏名称。
-101 个无头/平台用例通过，GitHub Actions 自动构建；发布仓库 <https://github.com/canwdev/rust-launcher>。
+101 个离线无头/平台用例通过（另有 2 个联网更新用例默认忽略），GitHub Actions 自动构建；发布仓库 <https://github.com/canwdev/rust-launcher>。
 真窗口首帧、常驻内存、空闲 0 帧、单实例与关闭到托盘已实测；真机 UAC 弹窗、资源管理器真实 OLE 拖放、
 共用数据文件、中文输入法与多屏高 DPI 仍待手工验收。
 界面规则见 [`docs/UI.md`](docs/UI.md)，数据规则见 [`docs/DATA.md`](docs/DATA.md)。

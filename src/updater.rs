@@ -40,56 +40,41 @@ pub enum UpdateState {
 }
 
 /// 检查 GitHub 最新 release；只有比当前版本新时才返回更新信息。
+/// 读公开的 releases.atom（不走有配额限制的 API，公开仓库也能稳定升级）。
 pub fn check() -> Result<Option<UpdateInfo>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let body = platform::http_get(
-        &url,
-        &[
-            ("Accept", "application/vnd.github+json"),
-            ("X-GitHub-Api-Version", "2022-11-28"),
-        ],
-    )?;
+    let url = format!("https://github.com/{REPO}/releases.atom");
+    let body = platform::http_get(&url, &[("Accept", "application/atom+xml")])?;
     let text = String::from_utf8_lossy(&body);
-    parse_release(&text, VERSION)
+    parse_feed(&text, VERSION)
 }
 
-fn parse_release(json: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("更新信息不是有效 JSON：{e}"))?;
-    let tag = value
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| String::from("发布缺少 tag_name"))?;
+fn parse_feed(feed: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
+    let Some(entry_at) = feed.find("<entry>") else {
+        return Ok(None);
+    };
+    let entry = &feed[entry_at..];
+    let entry = entry.find("</entry>").map_or(entry, |end| &entry[..end]);
+    let tag = if let Some(start) = entry.find("<title>") {
+        let rest = &entry[start + "<title>".len()..];
+        rest.find("</title>")
+            .map(|end| rest[..end].trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if tag.is_empty() {
+        return Err(String::from("发布列表里没有版本号"));
+    }
     let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
     if !is_newer(&version, current) {
         return Ok(None);
     }
-    let mut exe_url = None;
-    let mut sha_url = None;
-    if let Some(assets) = value.get("assets").and_then(|v| v.as_array()) {
-        for asset in assets {
-            let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let url = asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if url.is_empty() {
-                continue;
-            }
-            match name {
-                "rust-launcher.exe" => exe_url = Some(url.to_string()),
-                "rust-launcher.exe.sha256" => sha_url = Some(url.to_string()),
-                _ => {}
-            }
-        }
-    }
-    let exe_url = exe_url.ok_or_else(|| String::from("发布没有 rust-launcher.exe 附件"))?;
-    let sha_url = sha_url.ok_or_else(|| String::from("发布没有 rust-launcher.exe.sha256 附件"))?;
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     Ok(Some(UpdateInfo {
         version,
         tag: tag.trim().to_string(),
-        exe_url,
-        sha_url,
+        exe_url: format!("{base}/rust-launcher.exe"),
+        sha_url: format!("{base}/rust-launcher.exe.sha256"),
     }))
 }
 
@@ -245,12 +230,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
-/// 测试与本地开发用：从原始 JSON 解析发布信息。
-#[cfg(test)]
-pub fn parse_release_for_test(json: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
-    parse_release(json, current)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,24 +256,45 @@ mod tests {
     }
 
     #[test]
-    fn parses_latest_release_and_picks_assets() {
-        let json = r#"{
-          "tag_name": "v0.2.0",
-          "assets": [
-            {"name": "rust-launcher.exe", "browser_download_url": "https://x/exe"},
-            {"name": "rust-launcher.exe.sha256", "browser_download_url": "https://x/sha"}
-          ]
-        }"#;
-        let info = parse_release_for_test(json, "0.1.0")
-            .expect("能解析")
-            .expect("有更新");
+    #[ignore]
+    fn live_release_check_works() {
+        let result = check().expect("能连上 GitHub release API");
+        assert!(result.is_none(), "当前 release 与本地版本相同或更旧");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_download_verifies_release_asset() {
+        let tag = format!("v{VERSION}");
+        let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+        let info = UpdateInfo {
+            version: VERSION.to_string(),
+            tag,
+            exe_url: format!("{base}/rust-launcher.exe"),
+            sha_url: format!("{base}/rust-launcher.exe.sha256"),
+        };
+        let downloaded = download(&info).expect("能下载并核对发布包");
+        let bytes = std::fs::read(&downloaded.path).expect("下载文件在");
+        assert_eq!(sha256_hex(&bytes), downloaded.sha256);
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("rust-launcher-update"));
+    }
+
+    #[test]
+    fn parses_latest_feed_and_builds_asset_urls() {
+        let feed = r#"<feed>
+          <entry>
+            <link rel="alternate" type="text/html" href="https://github.com/canwdev/rust-launcher/releases/tag/v0.2.0"/>
+            <title>v0.2.0</title>
+          </entry>
+        </feed>"#;
+        let info = parse_feed(feed, "0.1.0").expect("能解析").expect("有更新");
         assert_eq!(info.version, "0.2.0");
-        assert_eq!(info.exe_url, "https://x/exe");
-        assert_eq!(info.sha_url, "https://x/sha");
-        assert!(
-            parse_release_for_test(json, "0.2.0")
-                .expect("能解析")
-                .is_none()
+        assert_eq!(info.tag, "v0.2.0");
+        assert_eq!(
+            info.exe_url,
+            format!("https://github.com/{REPO}/releases/download/v0.2.0/rust-launcher.exe")
         );
+        assert!(info.sha_url.ends_with("rust-launcher.exe.sha256"));
+        assert!(parse_feed(feed, "0.2.0").expect("能解析").is_none());
     }
 }
