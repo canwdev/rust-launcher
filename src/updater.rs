@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::i18n;
 use crate::platform;
 
 /// GitHub 仓库（公开，release 的 exe 与 .sha256 附件用于更新）。
@@ -63,7 +64,7 @@ fn parse_feed(feed: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
         String::new()
     };
     if tag.is_empty() {
-        return Err(String::from("发布列表里没有版本号"));
+        return Err(i18n::pick("发布列表里没有版本号", "No version in release feed").to_string());
     }
     let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
     if !is_newer(&version, current) {
@@ -110,17 +111,29 @@ pub fn download(info: &UpdateInfo) -> Result<Downloaded, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(String::from("更新校验文件格式不正确"));
+        return Err(i18n::pick("更新校验文件格式不正确", "Invalid checksum file").to_string());
     }
     let exe = platform::http_get(&info.exe_url, &[])?;
     let actual = sha256_hex(&exe);
     if actual != expected {
-        return Err(String::from("更新包校验失败"));
+        return Err(
+            i18n::pick("更新包校验失败", "Update checksum verification failed").to_string(),
+        );
     }
     let dir = std::env::temp_dir().join("rust-launcher-update");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("建更新目录失败：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        i18n::choose(
+            format!("建更新目录失败：{e}"),
+            format!("Failed to create update folder: {e}"),
+        )
+    })?;
     let path = dir.join(format!("rust-launcher-{}.exe", info.version));
-    std::fs::write(&path, &exe).map_err(|e| format!("写更新包失败：{e}"))?;
+    std::fs::write(&path, &exe).map_err(|e| {
+        i18n::choose(
+            format!("写更新包失败：{e}"),
+            format!("Failed to write update package: {e}"),
+        )
+    })?;
     Ok(Downloaded {
         version: info.version.clone(),
         path,
@@ -137,7 +150,12 @@ pub fn install_after_exit(downloaded: &Downloaded) -> Result<(), String> {
 fn install_impl(downloaded: &Downloaded) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    let exe = std::env::current_exe().map_err(|e| format!("找不到程序路径：{e}"))?;
+    let exe = std::env::current_exe().map_err(|e| {
+        i18n::choose(
+            format!("找不到程序路径：{e}"),
+            format!("Cannot locate executable: {e}"),
+        )
+    })?;
     Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(include_str!("updater/update.ps1"))
@@ -154,13 +172,22 @@ fn install_impl(downloaded: &Downloaded) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("启动更新进程失败：{e}"))?;
+        .map_err(|e| {
+            i18n::choose(
+                format!("启动更新进程失败：{e}"),
+                format!("Failed to start updater: {e}"),
+            )
+        })?;
     Ok(())
 }
 
 #[cfg(not(windows))]
 fn install_impl(_downloaded: &Downloaded) -> Result<(), String> {
-    Err(String::from("这个平台还不支持自动安装更新"))
+    Err(i18n::pick(
+        "这个平台还不支持自动安装更新",
+        "Automatic updates are not supported on this platform",
+    )
+    .to_string())
 }
 
 /// SHA-256，小写十六进制（不引外部依赖）。

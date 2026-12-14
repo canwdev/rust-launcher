@@ -1,6 +1,6 @@
 //! 应用状态、两种布局与输入。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -21,10 +21,13 @@ use crate::grid::{
     CELL_GAP, Grid, IconSize, Metrics, PAD_BOTTOM, PAD_TOP, SCROLLBAR_ROOM, SECTION_GAP,
     SECTION_HEAD_H, TABS_H, TOP_BAR_H,
 };
+use crate::i18n::{self, choose as tf, pick as t};
 use crate::icons::Icons;
 use crate::launch;
 use crate::platform;
-use crate::prefs::{self, ACCENT_PRESETS, LayoutPref, Prefs, ThemePref, WindowPosition};
+use crate::prefs::{
+    self, ACCENT_PRESETS, LanguagePref, LayoutPref, Prefs, ThemePref, WindowPosition,
+};
 use crate::store::{self, AppItem, Store};
 use crate::updater::{self, UpdateState};
 
@@ -40,22 +43,41 @@ const DIALOG_CLAUNCH: &str = "claunch-ini";
 const DIALOG_APP_ICON: &str = "app-icon";
 /// 窗口位置/大小变动后的落盘延迟。
 const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(700);
+/// 分页页签悬停切页的等待；拖着条目时更久，避免路过时误切页。
+const TAB_HOVER_DELAY: Duration = Duration::from_millis(200);
+const DRAG_TAB_HOVER_DELAY: Duration = Duration::from_millis(300);
 
-/// 数据里的特殊 Shell 位置：回收站、此电脑等，`path` 直接用解析名。
-const SHELL_LOCATIONS: [(&str, &str); 13] = [
-    ("回收站", "::{645FF040-5081-101B-9F08-00AA002F954E}"),
-    ("此电脑", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
-    ("控制面板", "::{26EE0668-A00A-44D7-9371-BEB064C98683}"),
-    ("个人文件夹", "shell:Profile"),
-    ("网络", "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),
-    ("启动", "shell:Startup"),
-    ("最近", "shell:Recent"),
-    ("桌面", "shell:Desktop"),
-    ("下载", "shell:Downloads"),
-    ("文档", "shell:Personal"),
-    ("图片", "shell:My Pictures"),
-    ("音乐", "shell:My Music"),
-    ("视频", "shell:My Video"),
+/// 数据里的特殊 Shell 位置：中文名、英文名、解析名。
+const SHELL_LOCATIONS: [(&str, &str, &str); 13] = [
+    (
+        "回收站",
+        "Recycle Bin",
+        "::{645FF040-5081-101B-9F08-00AA002F954E}",
+    ),
+    (
+        "此电脑",
+        "This PC",
+        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+    ),
+    (
+        "控制面板",
+        "Control Panel",
+        "::{26EE0668-A00A-44D7-9371-BEB064C98683}",
+    ),
+    ("个人文件夹", "Profile", "shell:Profile"),
+    (
+        "网络",
+        "Network",
+        "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+    ),
+    ("启动", "Startup", "shell:Startup"),
+    ("最近", "Recent", "shell:Recent"),
+    ("桌面", "Desktop", "shell:Desktop"),
+    ("下载", "Downloads", "shell:Downloads"),
+    ("文档", "Documents", "shell:Personal"),
+    ("图片", "Pictures", "shell:My Pictures"),
+    ("音乐", "Music", "shell:My Music"),
+    ("视频", "Videos", "shell:My Video"),
 ];
 
 /// QWERTY 顺序的前 26 个槽位键（与 mygo 一致）。
@@ -100,6 +122,14 @@ impl ViewMode {
 enum FabMode {
     Locations,
     Windows,
+}
+
+/// Toast 语气：成功用绿色，失败用红色，普通提示用中性色。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ToastTone {
+    Success,
+    Danger,
+    Info,
 }
 
 /// 设置面板的分类，对应左侧导航。
@@ -213,9 +243,6 @@ enum Action {
     OpenFolderPanel {
         guid: String,
     },
-    UpdateIcon {
-        guid: String,
-    },
     AddLocation {
         section: usize,
         slot: Option<usize>,
@@ -230,6 +257,17 @@ enum Action {
     /// 当前页已有这个路径：选中并滚到它。
     LocatePath {
         path: String,
+    },
+    /// 把一格拖到某一页的空白处/末尾（卷轴空白区、分页空白区）。
+    DropCellToSection {
+        from: DragCell,
+        section: usize,
+    },
+    /// 把一格拖到页签上：默认移到该页末尾，Ctrl 复制一份。
+    DropCellOnTab {
+        from: DragCell,
+        section: usize,
+        copy: bool,
     },
 }
 
@@ -360,6 +398,22 @@ pub struct Launcher {
     file_over: Option<CellRef>,
     /// 界面内拖动时，松手会落到的目标格与左右边。
     drag_mark: Option<DragMark>,
+    /// FAB 弹出层这一帧是否打开（滚轮优先滚菜单而不是切页）。
+    fab_popover_open: bool,
+    /// 当前帧是否有格子的右键菜单打开。
+    context_menu_open: Cell<bool>,
+    /// 分页页签悬停切页的计时（页面下标 + 开始时间）。
+    tab_hover: Option<(usize, Duration)>,
+    /// 拖条目悬停到页签上切页的计时（页面下标 + 开始时间）。
+    drag_tab_hover: Option<(usize, Duration)>,
+    /// 滚轮切页时指针所在的页签：停在它上面不再触发悬停切页（参考 MyGo）。
+    hover_ignored_tab: Option<usize>,
+    /// 分页页签上一帧的矩形，用于判断滚轮切页时指针在哪个页签。
+    tab_rects: Vec<Rect>,
+    /// 卷轴里拖动条目时，指针落在哪一节的空白处。
+    drag_section: Option<usize>,
+    /// 顶栏左侧显示的应用图标（随偏好即时更新）。
+    window_icon: Bitmap,
     /// 打开着的条目对话框。
     edit: Option<EditState>,
     /// 打开着的改名对话框。
@@ -393,8 +447,8 @@ pub struct Launcher {
     focus_search: bool,
     /// 召唤窗口时按偏好（指针处/屏幕中央）重新放置。
     place_window: bool,
-    /// 一次性错误提示（toast），报完就清。
-    toast: Option<String>,
+    /// 一次性提示（toast），报完就清。
+    toast: Option<(String, ToastTone)>,
     /// 设置面板当前分类。
     settings_page: SettingsPage,
     /// 开机自启动状态（打开设置时从系统读一次）。
@@ -438,8 +492,7 @@ impl Launcher {
         let loaded = Store::open(&store::data_base());
         let mut launcher = Launcher::with_store(loaded.store);
         if let Some(note) = loaded.note {
-            launcher.status = note.clone();
-            launcher.toast = Some(note);
+            launcher.report_error(note);
         }
         launcher.prefs = prefs;
         launcher.apply_prefs_shape();
@@ -456,13 +509,16 @@ impl Launcher {
             && let Some(shortcut) = desktop::parse_shortcut(&self.prefs.shortcut)
             && let Err(error) = desktop.set_shortcut(Some(shortcut))
         {
-            self.report_error(format!("全局快捷键注册失败：{error}"));
+            self.report_error(tf(
+                format!("全局快捷键注册失败：{error}"),
+                format!("Failed to register global hotkey: {error}"),
+            ));
         }
         self.applied_skip_taskbar = Some(self.prefs.tray_only);
         self.desktop = desktop;
         self.desktop.set_title(&self.window_title());
-        self.desktop
-            .set_app_icon(desktop::app_icon_for(&self.prefs, &self.store.base));
+        self.window_icon = desktop::app_icon_for(&self.prefs, &self.store.base);
+        self.desktop.set_app_icon(self.window_icon.clone());
         self.apply_prefs_shape();
     }
 
@@ -510,6 +566,7 @@ impl Launcher {
         let bitmap = desktop::app_icon_for(&self.prefs, &self.store.base);
         let (w, h) = bitmap.size();
         platform::set_window_icon(self.window_hwnd, w, h, bitmap.rgba());
+        self.window_icon = bitmap.clone();
         self.desktop.set_app_icon(bitmap);
         self.app_icon_preview.borrow_mut().take();
     }
@@ -519,12 +576,16 @@ impl Launcher {
         self.prefs.app_icon = stored;
         self.save_prefs();
         self.apply_app_icon();
+        self.notify_success(t("已更新程序图标", "App icon updated").to_string());
     }
 
     fn set_app_icon_from_file(&mut self, path: &Path, index: i32) {
         match crate::icons::import_custom_icon(&self.store.base, path, index) {
             Ok(stored) => self.set_app_icon(stored),
-            Err(reason) => self.report_error(format!("程序图标设置失败：{reason}")),
+            Err(reason) => self.report_error(tf(
+                format!("程序图标设置失败：{reason}"),
+                format!("Failed to update app icon: {reason}"),
+            )),
         }
     }
 
@@ -532,6 +593,7 @@ impl Launcher {
         self.prefs.app_icon.clear();
         self.save_prefs();
         self.apply_app_icon();
+        self.notify_success(t("已恢复默认程序图标", "Restored default app icon").to_string());
     }
 
     pub fn with_store(store: Store) -> Launcher {
@@ -566,6 +628,14 @@ impl Launcher {
             persist: false,
             file_over: None,
             drag_mark: None,
+            fab_popover_open: false,
+            context_menu_open: Cell::new(false),
+            tab_hover: None,
+            drag_tab_hover: None,
+            hover_ignored_tab: None,
+            tab_rects: Vec::new(),
+            drag_section: None,
+            window_icon: desktop::app_icon(),
             edit: None,
             rename: None,
             title_dialog: None,
@@ -612,10 +682,27 @@ impl Launcher {
         if self.persist
             && let Err(reason) = self.store.save()
         {
-            self.report_error(format!("{status}；保存失败：{reason}"));
+            self.report_error(tf(
+                format!("{status}；保存失败：{reason}"),
+                format!("{status}; save failed: {reason}"),
+            ));
             return;
         }
         self.status = status;
+    }
+
+    /// 数据面板操作：成功弹成功 toast，落盘失败弹错误 toast。
+    fn persist_toast(&mut self, status: String) {
+        if self.persist
+            && let Err(reason) = self.store.save()
+        {
+            self.report_error(tf(
+                format!("{status}；保存失败：{reason}"),
+                format!("{status}; save failed: {reason}"),
+            ));
+            return;
+        }
+        self.notify_success(status);
     }
 
     /// 设置开关这类不需要状态文案的保存；出错才报。
@@ -623,7 +710,10 @@ impl Launcher {
         if self.persist
             && let Err(reason) = self.store.save()
         {
-            self.report_error(format!("保存失败：{reason}"));
+            self.report_error(tf(
+                format!("保存失败：{reason}"),
+                format!("Save failed: {reason}"),
+            ));
         }
     }
 
@@ -631,13 +721,28 @@ impl Launcher {
         if self.persist
             && let Err(reason) = self.prefs.save(&self.store.base)
         {
-            self.report_error(format!("保存设置失败：{reason}"));
+            self.report_error(tf(
+                format!("保存设置失败：{reason}"),
+                format!("Failed to save settings: {reason}"),
+            ));
         }
+    }
+
+    /// 成功提示：状态与成功 toast。
+    fn notify_success(&mut self, message: String) {
+        self.toast = Some((message.clone(), ToastTone::Success));
+        self.status = message;
+    }
+
+    /// 普通提示。
+    fn notify_info(&mut self, message: String) {
+        self.toast = Some((message.clone(), ToastTone::Info));
+        self.status = message;
     }
 
     /// 报错：状态栏与一次性 toast 都显示，测试也能读到 `status`。
     fn report_error(&mut self, message: String) {
-        self.toast = Some(message.clone());
+        self.toast = Some((message.clone(), ToastTone::Danger));
         self.status = message;
     }
 
@@ -662,7 +767,7 @@ impl Launcher {
             match desktop::parse_shortcut(&text) {
                 Some(shortcut) => Some(shortcut),
                 None => {
-                    self.report_error(String::from("快捷键格式无效"));
+                    self.report_error(t("快捷键格式无效", "Invalid shortcut").to_string());
                     return;
                 }
             }
@@ -672,22 +777,31 @@ impl Launcher {
                 self.prefs.shortcut = text;
                 self.save_prefs();
                 self.status = if self.prefs.shortcut.is_empty() {
-                    String::from("已清除全局快捷键")
+                    t("已清除全局快捷键", "Global hotkey cleared").to_string()
                 } else {
-                    format!(
-                        "已设置全局快捷键 {}",
-                        shortcut_label_text(&self.prefs.shortcut)
+                    tf(
+                        format!(
+                            "已设置全局快捷键 {}",
+                            shortcut_label_text(&self.prefs.shortcut)
+                        ),
+                        format!(
+                            "Global hotkey set to {}",
+                            shortcut_label_text(&self.prefs.shortcut)
+                        ),
                     )
                 };
             }
-            Err(reason) => self.report_error(format!("这个快捷键用不了：{reason}")),
+            Err(reason) => self.report_error(tf(
+                format!("这个快捷键用不了：{reason}"),
+                format!("This shortcut cannot be used: {reason}"),
+            )),
         }
     }
 
     /// 重新从磁盘读数据文件手工改动（设置里的「刷新」）。
     fn refresh_data(&mut self) {
         if !self.store.path.exists() {
-            self.status = String::from("数据文件不存在");
+            self.report_error(t("数据文件不存在", "Data file does not exist").to_string());
             return;
         }
         let loaded = Store::open(&self.store.base);
@@ -698,7 +812,7 @@ impl Launcher {
         if let Some(note) = loaded.note {
             self.report_error(note);
         } else {
-            self.status = String::from("已刷新数据");
+            self.notify_success(t("已刷新数据", "Data reloaded").to_string());
         }
     }
 
@@ -722,9 +836,12 @@ impl Launcher {
         let count = missing.len();
         self.missing = missing;
         if count == 0 {
-            self.status = String::from("所有条目都可用");
+            self.notify_success(t("所有条目都可用", "All items are available").to_string());
         } else {
-            self.status = format!("{count} 个条目不可用（已置灰）");
+            self.notify_info(tf(
+                format!("{count} 个条目不可用（已置灰）"),
+                format!("{count} unavailable items (dimmed)"),
+            ));
         }
     }
 
@@ -733,9 +850,9 @@ impl Launcher {
         match claunch::import_into(&mut self.store, &path) {
             Ok(summary) => {
                 if summary.tabs == 0 {
-                    let message = String::from("没有可导入的页面");
+                    let message = t("没有可导入的页面", "No pages to import").to_string();
                     self.migrate_status = Some(message.clone());
-                    self.status = message;
+                    self.notify_info(message);
                     return;
                 }
                 if let Some(first) = summary.first_section {
@@ -745,18 +862,33 @@ impl Launcher {
                 self.missing.clear();
                 self.fix_selection();
                 let message = if summary.skipped > 0 {
-                    format!(
-                        "已从 CLaunch 导入 {} 页 {} 项（跳过 {} 项）",
-                        summary.tabs, summary.items, summary.skipped
+                    tf(
+                        format!(
+                            "已从 CLaunch 导入 {} 页 {} 项（跳过 {} 项）",
+                            summary.tabs, summary.items, summary.skipped
+                        ),
+                        format!(
+                            "Imported {} pages, {} items from CLaunch ({} skipped)",
+                            summary.tabs, summary.items, summary.skipped
+                        ),
                     )
                 } else {
-                    format!("已从 CLaunch 导入 {} 页 {} 项", summary.tabs, summary.items)
+                    tf(
+                        format!("已从 CLaunch 导入 {} 页 {} 项", summary.tabs, summary.items),
+                        format!(
+                            "Imported {} pages, {} items from CLaunch",
+                            summary.tabs, summary.items
+                        ),
+                    )
                 };
                 self.migrate_status = Some(message.clone());
-                self.persist_status(message);
+                self.persist_toast(message);
             }
             Err(reason) => {
-                let message = format!("CLaunch 迁移失败：{reason}");
+                let message = tf(
+                    format!("CLaunch 迁移失败：{reason}"),
+                    format!("CLaunch migration failed: {reason}"),
+                );
                 self.migrate_status = Some(message.clone());
                 self.report_error(message);
             }
@@ -834,7 +966,10 @@ impl Launcher {
         };
         match updater::install_after_exit(&downloaded) {
             Ok(()) => ui.quit(),
-            Err(reason) => self.report_error(format!("更新安装失败：{reason}")),
+            Err(reason) => self.report_error(tf(
+                format!("更新安装失败：{reason}"),
+                format!("Failed to install update: {reason}"),
+            )),
         }
     }
 
@@ -907,6 +1042,10 @@ impl Launcher {
     }
 
     fn on_mode_changed(&mut self, old: ViewMode) {
+        self.tab_hover = None;
+        self.drag_tab_hover = None;
+        self.hover_ignored_tab = None;
+        self.tab_rects.clear();
         self.update_content_top();
         if self.mode == ViewMode::Scroll && old != ViewMode::Scroll {
             self.pending_scroll = Some(self.section);
@@ -914,6 +1053,9 @@ impl Launcher {
     }
 
     fn on_query_changed(&mut self) {
+        self.tab_hover = None;
+        self.drag_tab_hover = None;
+        self.hover_ignored_tab = None;
         self.sel = None;
         self.hover = None;
         self.drag_mark = None;
@@ -928,6 +1070,8 @@ impl Launcher {
     fn goto(&mut self, index: usize) {
         let last = self.store.categories.len().saturating_sub(1);
         let index = index.min(last);
+        self.tab_hover = None;
+        self.drag_tab_hover = None;
         self.section = index;
         if self.effective_scroll() {
             self.pending_scroll = Some(index);
@@ -985,11 +1129,9 @@ impl Launcher {
             let Some(item) = self.store.item(guid) else {
                 continue;
             };
-            let hit = terms.iter().all(|term| {
-                contains_query(&item.name, term)
-                    || (self.prefs.search.path && contains_query(&item.path, term))
-                    || (self.prefs.search.args && contains_query(&item.args, term))
-            });
+            let hit = terms
+                .iter()
+                .all(|term| contains_query(&item.name, term) || contains_query(&item.path, term));
             if hit {
                 cells.push(CellRef { section, slot });
             }
@@ -1135,7 +1277,7 @@ impl Launcher {
     /// 启动一格里的条目；文件夹条目改为展开文件夹面板。
     fn launch_cell(&mut self, cell: CellRef) {
         let Some(item) = self.item_at(cell) else {
-            self.status = String::from("这一格是空的，没有可启动的条目");
+            self.status = t("这一格是空的，没有可启动的条目", "This cell is empty").to_string();
             return;
         };
         let name = item.name.clone();
@@ -1147,12 +1289,17 @@ impl Launcher {
         match launch::start(&self.store, item) {
             Ok(()) => {
                 self.missing.remove(&guid);
-                self.status = format!("已启动 {name}");
+                self.status = tf(format!("已启动 {name}"), format!("Launched {name}"));
                 if self.store.settings.auto_hide {
                     self.hide_after_launch = true;
                 }
             }
-            Err(reason) => self.report_error(format!("{name} 启动不了：{reason}")),
+            Err(reason) => {
+                self.report_error(tf(
+                    format!("{name} 启动不了：{reason}"),
+                    format!("Could not launch {name}: {reason}"),
+                ));
+            }
         }
     }
 
@@ -1215,7 +1362,7 @@ impl Launcher {
             return;
         };
         let Some(path) = folder_path_of(&self.store, item) else {
-            self.status = String::from("这条目不是文件夹");
+            self.status = t("这条目不是文件夹", "This item is not a folder").to_string();
             return;
         };
         let title = item.name.clone();
@@ -1244,7 +1391,8 @@ impl Launcher {
                 panel.rx = Some(rx);
             } else {
                 panel.loading = false;
-                panel.error = Some(String::from("起不了读目录线程"));
+                panel.error =
+                    Some(t("起不了读目录线程", "Could not start folder reader").to_string());
             }
         } else {
             match read_folder_entries(&path) {
@@ -1493,7 +1641,14 @@ impl Launcher {
     }
 
     /// 指针、悬停、拖放目标都从同一份几何来，状态只写一遍。
-    fn update_hover(&mut self, ui: &Ui) {
+    /// 菜单或设置打开时，图标不响应悬停。
+    fn update_hover(&mut self, ui: &Ui, allow: bool) {
+        if !allow {
+            self.hover = None;
+            self.file_over = None;
+            self.drag_mark = None;
+            return;
+        }
         let pointer = ui.input().pointer;
         self.hover = pointer.and_then(|(x, y)| self.hit(x, y));
         self.file_over = if ui.files_hovering() {
@@ -1501,9 +1656,14 @@ impl Launcher {
         } else {
             None
         };
-        self.drag_mark = if ui.is_dragging() {
+        let drag_from = ui.drag_payload::<DragCell>().copied();
+        self.drag_mark = if ui.is_dragging() && drag_from.is_some() {
             pointer.and_then(|(x, y)| {
                 let cell = self.hit(x, y)?;
+                let from = drag_from?;
+                if from.section == cell.section && from.slot == cell.slot {
+                    return None;
+                }
                 let rect = self.cell_window_rect(cell)?;
                 Some(DragMark {
                     cell,
@@ -1561,14 +1721,17 @@ impl Launcher {
             }
         }
         if added == 0 {
-            self.status = String::from("没有可添加的文件");
+            self.status = t("没有可添加的文件", "No files to add").to_string();
             return;
         }
         self.fix_selection();
         if let Some(cell) = first_cell {
             self.sel = Some(cell);
         }
-        self.persist_status(format!("已添加 {added} 项"));
+        self.persist_status(tf(
+            format!("已添加 {added} 项"),
+            format!("Added {added} items"),
+        ));
     }
 
     fn add_files_at_current(&mut self, paths: Vec<PathBuf>) {
@@ -1578,11 +1741,14 @@ impl Launcher {
         let at = self.store.slots_len(section);
         let added = self.store.add_paths_at(section, at, &paths);
         if added.is_empty() {
-            self.status = String::from("没有可添加的文件");
+            self.status = t("没有可添加的文件", "No files to add").to_string();
             return;
         }
         self.sel = Some(CellRef { section, slot: at });
-        self.persist_status(format!("已添加 {} 项", added.len()));
+        self.persist_status(tf(
+            format!("已添加 {} 项", added.len()),
+            format!("Added {} items", added.len()),
+        ));
     }
 }
 
@@ -1660,11 +1826,6 @@ impl App for Launcher {
         if events.hotkey_pressed {
             self.toggle_requested = true;
         }
-        if std::mem::take(&mut self.hide_after_launch)
-            || std::mem::take(&mut self.minimize_requested)
-        {
-            app.minimize_window(Window::MAIN);
-        }
         if self.hide_requested {
             self.hide_requested = false;
             self.save_prefs();
@@ -1694,6 +1855,19 @@ impl App for Launcher {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let now = ui.elapsed();
+        ui.set_locale(i18n::locale());
+        let context_menu_was_open = self.context_menu_open.replace(false);
+        if std::mem::take(&mut self.hide_after_launch)
+            || std::mem::take(&mut self.minimize_requested)
+        {
+            ui.minimize_window();
+        }
+        // 设置里按 Esc 只关设置，绝不再继续触发「Esc 收起窗口」。
+        if ui.is_dialog_open(DIALOG_SETTINGS) && ui.take_key(Key::Escape) {
+            ui.close_dialog(DIALOG_SETTINGS);
+            ui.clear_focus();
+            ui.request_repaint();
+        }
         self.poll_folder();
         let inbox: Vec<AsyncMessage> = self
             .async_results
@@ -1702,7 +1876,7 @@ impl App for Launcher {
             .unwrap_or_default();
         for message in inbox {
             match message {
-                AsyncMessage::Status(Ok(status)) => self.status = status,
+                AsyncMessage::Status(Ok(status)) => self.notify_success(status),
                 AsyncMessage::Status(Err(reason)) => self.report_error(reason),
                 AsyncMessage::Icons(updated) => {
                     let count = updated.len();
@@ -1719,13 +1893,19 @@ impl App for Launcher {
                             self.sources.borrow_mut().remove(&guid);
                         }
                     }
-                    self.persist_status(format!("已更新 {count} 个图标"));
+                    self.persist_toast(tf(
+                        format!("已更新 {count} 个图标"),
+                        format!("Updated {count} icons"),
+                    ));
                 }
                 AsyncMessage::UpdateChecked(result) => match result {
                     Ok(Some(info)) => {
                         if !self.update_notified {
                             self.update_notified = true;
-                            self.toast = Some(format!("发现新版本 v{}", info.version));
+                            self.notify_info(tf(
+                                format!("发现新版本 v{}", info.version),
+                                format!("New version v{} available", info.version),
+                            ));
                         }
                         self.update_state = UpdateState::Found(info);
                     }
@@ -1754,7 +1934,10 @@ impl App for Launcher {
                     Ok(downloaded) => self.update_state = UpdateState::Ready(downloaded),
                     Err(reason) => {
                         self.update_state = UpdateState::Failed(reason.clone());
-                        self.report_error(format!("更新下载失败：{reason}"));
+                        self.report_error(tf(
+                            format!("更新下载失败：{reason}"),
+                            format!("Failed to download update: {reason}"),
+                        ));
                     }
                 },
             }
@@ -1771,10 +1954,21 @@ impl App for Launcher {
             self.icons.start(waker, paths);
         }
         self.icons.drain();
-        if let Some(message) = self.toast.take() {
-            ui.toast(message).danger();
+        if let Some((message, tone)) = self.toast.take() {
+            match tone {
+                ToastTone::Success => {
+                    ui.toast(message).success();
+                }
+                ToastTone::Danger => {
+                    ui.toast(message).danger();
+                }
+                ToastTone::Info => {
+                    ui.toast(message);
+                }
+            }
         }
         self.window_hwnd = Self::owner_hwnd(ui);
+        platform::clear_maximize_box(self.window_hwnd);
         let title = self.window_title();
         ui.set_title(&title);
         self.desktop.set_title(&title);
@@ -1864,8 +2058,15 @@ impl App for Launcher {
             self.last_pointer = pointer;
             self.keyboard_nav = false;
         }
-        self.update_hover(ui);
-        if !self.keyboard_nav {
+        let dialogs_open = ui.is_dialog_open(DIALOG_EDIT)
+            || ui.is_dialog_open(DIALOG_RENAME)
+            || ui.is_dialog_open(DIALOG_CONFIRM)
+            || ui.is_dialog_open(DIALOG_SETTINGS)
+            || ui.is_dialog_open(DIALOG_FOLDER)
+            || ui.is_dialog_open(DIALOG_TITLE);
+        let overlays_open = dialogs_open || self.fab_popover_open || context_menu_was_open;
+        self.update_hover(ui, !overlays_open);
+        if !self.keyboard_nav && !overlays_open {
             if let Some(cell) = self.hover {
                 if self.item_at(cell).is_some() {
                     self.section = cell.section;
@@ -1877,13 +2078,7 @@ impl App for Launcher {
                 self.sel = None;
             }
         }
-        let dialogs_open = ui.is_dialog_open(DIALOG_EDIT)
-            || ui.is_dialog_open(DIALOG_RENAME)
-            || ui.is_dialog_open(DIALOG_CONFIRM)
-            || ui.is_dialog_open(DIALOG_SETTINGS)
-            || ui.is_dialog_open(DIALOG_FOLDER)
-            || ui.is_dialog_open(DIALOG_TITLE);
-        self.suppress_scroll = !dialogs_open && self.handle_wheel(ui);
+        self.suppress_scroll = !overlays_open && self.handle_wheel(ui);
 
         let mut actions = Vec::new();
         let mut search_response = None;
@@ -1909,16 +2104,51 @@ impl App for Launcher {
         folder_panel(self, ui);
         keys(self, ui, search_response.as_ref());
         self.apply_actions(ui, actions);
+        if self.hide_after_launch || self.minimize_requested {
+            ui.request_repaint();
+        }
 
-        // 拖动时跟着指针的小标签：只在窗口内拖动时显示。
-        let drag_payload = ui.drag_payload::<DragCell>().copied();
-        if let Some(drag) = drag_payload {
-            let label = self
-                .store
-                .at(drag.section, drag.slot)
-                .map_or_else(|| String::from("空白格"), |item| item.name.clone());
+        // 拖动时跟着指针的小卡片：图标 + 名称（页面拖动显示页名）。
+        if let Some(drag) = ui.drag_payload::<DragCell>().copied() {
+            let item = self.store.at(drag.section, drag.slot);
+            let label = item.map_or_else(
+                || t("空白格", "Empty slot").to_string(),
+                |item| item.name.clone(),
+            );
+            let icon = item.and_then(|item| self.icon_of(item));
+            let run_as_admin = item.is_some_and(|item| item.run_as_admin);
             ui.drag_preview(|ui| {
-                ui.text(label.as_str()).text_size(12.0);
+                ui.row().gap(8.0).items_center().children(|ui| {
+                    match icon.as_ref() {
+                        Some(bitmap) => {
+                            ui.image(bitmap).size(24.0, 24.0);
+                        }
+                        None => {
+                            ui.container(
+                                Style::row()
+                                    .size(24.0, 24.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(placeholder_color(&label))
+                                    .rounded(7.0),
+                            )
+                            .children(|ui| {
+                                let initial = label.chars().next().unwrap_or('?');
+                                ui.text(format_args!("{initial}"))
+                                    .text_size(12.0)
+                                    .text_color(Color::hex(0xffffff));
+                            });
+                        }
+                    }
+                    ui.column().gap(2.0).children(|ui| {
+                        ui.text(label.as_str()).text_size(12.5).font_medium();
+                        if run_as_admin {
+                            ui.text(t("以管理员身份运行", "Run as administrator"))
+                                .text_size(10.5)
+                                .muted();
+                        }
+                    });
+                });
             });
         } else if let Some(drag) = ui.drag_payload::<PageDrag>().copied() {
             let label = self
@@ -1928,7 +2158,10 @@ impl App for Launcher {
                 .map(|category| category.name.clone())
                 .unwrap_or_default();
             ui.drag_preview(|ui| {
-                ui.text(label.as_str()).text_size(12.0);
+                ui.row().gap(8.0).items_center().children(|ui| {
+                    ui.icon(IconName::Folder).size(18.0);
+                    ui.text(label.as_str()).text_size(12.5).font_medium();
+                });
             });
         }
     }
@@ -1947,9 +2180,9 @@ impl Launcher {
         }
     }
 
-    /// 滚轮翻页：返回是否吃掉了这次滚轮（吃了就还原滚动区偏移）。
+    /// 滚轮翻页（只用于分页布局）：返回是否吃掉了这次滚轮（吃了就还原滚动区偏移）。
     fn handle_wheel(&mut self, ui: &Ui) -> bool {
-        if self.searching() {
+        if self.searching() || self.mode != ViewMode::Paged || self.fab_popover_open {
             self.wheel_sum = 0.0;
             return false;
         }
@@ -1989,6 +2222,11 @@ impl Launcher {
         let next = ((self.section as isize + delta).rem_euclid(count as isize)) as usize;
         if self.mode == ViewMode::Paged {
             self.paged_offset = 0.0;
+            if let Some((x, y)) = input.pointer
+                && let Some(index) = self.tab_rects.iter().position(|rect| rect.contains(x, y))
+            {
+                self.hover_ignored_tab = Some(index);
+            }
         }
         self.goto(next);
         true
@@ -2012,7 +2250,7 @@ impl Launcher {
                     section: to.section,
                     slot: target,
                 });
-                self.persist_status(String::from("已移动条目"));
+                self.persist_status(t("已移动条目", "Item moved").to_string());
             }
         } else {
             let at = to.slot + usize::from(after);
@@ -2032,9 +2270,65 @@ impl Launcher {
                     slot,
                 });
                 self.fix_selection();
-                self.persist_status(format!("已移到「{dest_name}」"));
+                self.persist_status(tf(
+                    format!("已移到「{dest_name}」"),
+                    format!("Moved to “{dest_name}”"),
+                ));
             }
         }
+    }
+
+    /// 把一格拖到某一页末尾（拖到页签、节标题或空白区域）。
+    fn drop_cell_to_section(&mut self, from: DragCell, section: usize) {
+        if section >= self.store.categories.len() {
+            return;
+        }
+        if from.section == section && from.slot + 1 == self.store.slots_len(section) {
+            return;
+        }
+        let at = self.store.slots_len(section);
+        let dest_name = self.store.categories[section].name.clone();
+        if self
+            .store
+            .move_slot_to(from.section, from.slot, section, at)
+        {
+            let slot = at.min(self.store.slots_len(section).saturating_sub(1));
+            self.sel = Some(CellRef { section, slot });
+            self.fix_selection();
+            self.persist_status(tf(
+                format!("已移到「{dest_name}」"),
+                format!("Moved to “{dest_name}”"),
+            ));
+        }
+    }
+
+    /// 把一格拖到页签上：移到目标页末尾；按住 Ctrl 复制，落在当前页默认不动。
+    fn drop_cell_on_tab(&mut self, from: DragCell, section: usize, copy: bool) {
+        if section >= self.store.categories.len() {
+            return;
+        }
+        let dest_name = self.store.categories[section].name.clone();
+        if copy {
+            let at = self.store.slots_len(section);
+            if self
+                .store
+                .duplicate_item_to(from.section, from.slot, section, at)
+                .is_some()
+            {
+                let slot = at.min(self.store.slots_len(section).saturating_sub(1));
+                self.sel = Some(CellRef { section, slot });
+                self.fix_selection();
+                self.persist_status(tf(
+                    format!("已复制到「{dest_name}」"),
+                    format!("Copied to “{dest_name}”"),
+                ));
+            }
+            return;
+        }
+        if from.section == section {
+            return;
+        }
+        self.drop_cell_to_section(from, section);
     }
 
     fn apply_actions(&mut self, ui: &mut Ui<'_>, actions: Vec<Action>) {
@@ -2043,23 +2337,37 @@ impl Launcher {
                 Action::Activate(cell) => activate(self, cell),
                 Action::Launch(cell) => self.launch_cell(cell),
                 Action::DropCell { from, to, after } => self.drop_cell(from, to, after),
+                Action::DropCellToSection { from, section } => {
+                    self.drop_cell_to_section(from, section)
+                }
+                Action::DropCellOnTab {
+                    from,
+                    section,
+                    copy,
+                } => self.drop_cell_on_tab(from, section, copy),
                 Action::PickFiles => {
                     ui.show_file_dialog(
                         DIALOG_ADD_FILES,
-                        FileDialog::open_files().title("添加文件"),
+                        FileDialog::open_files().title(t("添加文件", "Add files")),
                     );
                 }
                 Action::NewCategory => {
-                    let name = String::from("新页面");
+                    let name = t("新页面", "New page").to_string();
                     let index = self.store.add_category(&name);
                     self.goto(index);
-                    self.persist_status(format!("已新建页面「{name}」"));
+                    self.persist_status(tf(
+                        format!("已新建页面「{name}」"),
+                        format!("Created page “{name}”"),
+                    ));
                 }
                 Action::DuplicateCategory { index } => {
                     if let Some(new_index) = self.store.duplicate_category(index) {
                         let name = self.store.categories[new_index].name.clone();
                         self.goto(new_index);
-                        self.persist_status(format!("已复制页面「{name}」"));
+                        self.persist_status(tf(
+                            format!("已复制页面「{name}」"),
+                            format!("Duplicated page “{name}”"),
+                        ));
                     }
                 }
                 Action::RenameCategory { index, name } => {
@@ -2079,7 +2387,10 @@ impl Launcher {
                     if empty {
                         if self.store.remove_category(index) {
                             self.fix_selection();
-                            self.persist_status(format!("已删除页面「{name}」"));
+                            self.persist_status(tf(
+                                format!("已删除页面「{name}」"),
+                                format!("Deleted page “{name}”"),
+                            ));
                         }
                     } else {
                         self.confirm = Some(Confirm::Category { index, name });
@@ -2131,19 +2442,19 @@ impl Launcher {
                             slot: cell.slot + 1,
                         });
                         self.fix_selection();
-                        self.persist_status(String::from("已复制条目"));
+                        self.persist_status(t("已创建副本", "Copy created").to_string());
                     }
                 }
                 Action::InsertBlank { cell } => {
                     if self.store.insert_blank(cell.section, cell.slot) {
                         self.sel = Some(cell);
-                        self.persist_status(String::from("已插入空白格"));
+                        self.persist_status(t("已插入空白格", "Inserted empty slot").to_string());
                     }
                 }
                 Action::DeleteBlank { cell } => {
                     if self.store.delete_blank(cell.section, cell.slot) {
                         self.fix_selection();
-                        self.persist_status(String::from("已删除空白格"));
+                        self.persist_status(t("已删除空白格", "Removed empty slot").to_string());
                     }
                 }
                 Action::RequestDeleteItem { guid, name } => {
@@ -2160,7 +2471,7 @@ impl Launcher {
                     let target = path.clone();
                     self.run_async(ui, move || {
                         platform::open_containing(&target, 0)
-                            .map(|()| String::from("已打开所在文件夹"))
+                            .map(|()| t("已打开所在文件夹", "Opened containing folder").to_string())
                     });
                 }
                 Action::SystemMenu { path } => {
@@ -2168,7 +2479,7 @@ impl Launcher {
                     let target = path.clone();
                     self.run_async(ui, move || {
                         platform::show_system_menu(&target, owner)
-                            .map(|()| String::from("已打开系统右键菜单"))
+                            .map(|()| t("已打开系统右键菜单", "Opened system menu").to_string())
                     });
                 }
                 Action::ShowProperties { path } => {
@@ -2176,11 +2487,10 @@ impl Launcher {
                     let target = path.clone();
                     self.run_async(ui, move || {
                         platform::show_properties(&target, owner)
-                            .map(|()| String::from("已打开属性"))
+                            .map(|()| t("已打开属性", "Opened properties").to_string())
                     });
                 }
                 Action::OpenFolderPanel { guid } => self.open_folder_panel(&guid),
-                Action::UpdateIcon { guid } => self.update_icon(&guid),
                 Action::AddLocation {
                     section,
                     slot,
@@ -2208,7 +2518,10 @@ impl Launcher {
                                 };
                                 self.store.set_slot(section, slot, item);
                                 self.sel = Some(CellRef { section, slot });
-                                self.persist_status(format!("已添加 {name}"));
+                                self.persist_status(tf(
+                                    format!("已添加 {name}"),
+                                    format!("Added {name}"),
+                                ));
                                 continue;
                             }
                             slot
@@ -2219,7 +2532,7 @@ impl Launcher {
                     if self.store.add_location(section, at, name, path).is_some() {
                         self.sel = Some(CellRef { section, slot: at });
                         self.fix_selection();
-                        self.persist_status(format!("已添加 {name}"));
+                        self.persist_status(tf(format!("已添加 {name}"), format!("Added {name}")));
                     }
                 }
                 Action::LocatePath { path } => {
@@ -2245,7 +2558,10 @@ impl Launcher {
                             .is_some_and(|item| item.path.eq_ignore_ascii_case(&path))
                     }) {
                         self.choose_cell(CellRef { section, slot }, true);
-                        self.status = format!("已在当前页：{name}");
+                        self.status = tf(
+                            format!("已在当前页：{name}"),
+                            format!("Already on this page: {name}"),
+                        );
                     } else {
                         let stored_path = if store::is_shell_target(&path) {
                             path.clone()
@@ -2267,7 +2583,10 @@ impl Launcher {
                         let at = self.store.slots_len(section);
                         if self.store.insert_item(section, at, item).is_some() {
                             self.choose_cell(CellRef { section, slot: at }, true);
-                            self.persist_status(format!("已添加 {name}"));
+                            self.persist_status(tf(
+                                format!("已添加 {name}"),
+                                format!("Added {name}"),
+                            ));
                         }
                     }
                 }
@@ -2292,7 +2611,10 @@ impl Launcher {
             let name = self.store.categories[at].name.clone();
             self.section = at;
             self.fix_selection();
-            self.persist_status(format!("已复制页面「{name}」"));
+            self.persist_status(tf(
+                format!("已复制页面「{name}」"),
+                format!("Duplicated page “{name}”"),
+            ));
             return;
         }
         let category = self.store.categories.remove(from);
@@ -2303,44 +2625,7 @@ impl Launcher {
         self.store.categories.insert(at, category);
         self.section = at;
         self.fix_selection();
-        self.persist_status(String::from("已调整页面顺序"));
-    }
-
-    fn update_icon(&mut self, guid: &str) {
-        let Some(item) = self.store.item(guid).cloned() else {
-            return;
-        };
-        if item.icon.contains("custom-icons") {
-            self.status = String::from("这是用户指定的图标，无需更新");
-            return;
-        }
-        // 与 mygo 同序：快捷方式本身优先（Explorer 画的带角标图标），其次目标/路径。
-        let source = if !item.link.is_empty() {
-            let link = self.store.resolve(&item.link);
-            link.exists().then_some(link)
-        } else {
-            None
-        }
-        .or_else(|| (!item.path.trim().is_empty()).then(|| self.store.resolve(&item.path)));
-        let Some(source) = source else {
-            self.report_error(String::from("这个条目没有可取图标的来源"));
-            return;
-        };
-        let base = self.store.base.clone();
-        match crate::icons::export_cached_icon(&base, &source) {
-            Ok(stored) => {
-                if !item.icon.is_empty() && !store::is_shell_target(&item.icon) {
-                    self.icons.forget(&self.store.resolve(&item.icon));
-                }
-                self.icons.forget(&self.store.resolve(&stored));
-                if let Some(slot) = self.store.apps.get_mut(guid) {
-                    slot.icon = stored;
-                }
-                self.sources.borrow_mut().remove(guid);
-                self.persist_status(String::from("已更新图标"));
-            }
-            Err(reason) => self.report_error(format!("更新图标失败：{reason}")),
-        }
+        self.persist_status(t("已调整页面顺序", "Page order updated").to_string());
     }
 
     fn update_all_icons(&mut self, ui: &Ui) {
@@ -2361,7 +2646,7 @@ impl Launcher {
             }
         }
         if items.is_empty() {
-            self.status = String::from("没有可更新的图标");
+            self.notify_info(t("没有可更新的图标", "No icons to update").to_string());
             return;
         }
         self.run_async_icons(ui, items);
@@ -2386,7 +2671,12 @@ fn folder_path_of(store: &Store, item: &AppItem) -> Option<PathBuf> {
 
 /// 读文件夹面板的一层子项：目录在前，名字不区分大小写排序，最多 500 项。
 fn read_folder_entries(path: &Path) -> Result<Vec<FolderEntry>, String> {
-    let reader = std::fs::read_dir(path).map_err(|e| format!("读不出文件夹：{e}"))?;
+    let reader = std::fs::read_dir(path).map_err(|e| {
+        tf(
+            format!("读不出文件夹：{e}"),
+            format!("Cannot read folder: {e}"),
+        )
+    })?;
     let mut entries = Vec::new();
     for entry in reader.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -2417,7 +2707,7 @@ fn folder_panel(app: &mut Launcher, ui: &mut Ui<'_>) {
     if !ui.is_dialog_open(DIALOG_FOLDER) {
         ui.open_dialog(DIALOG_FOLDER);
     }
-    let mut panel = app.folder.take().expect("文件夹面板存在");
+    let mut panel = app.folder.take().expect("folder panel exists");
     let icons: Vec<Option<Bitmap>> = panel
         .entries
         .iter()
@@ -2427,7 +2717,10 @@ fn folder_panel(app: &mut Launcher, ui: &mut Ui<'_>) {
     let mut open_dir: Option<PathBuf> = None;
     let mut refresh = false;
     let mut close = false;
-    let title = format!("文件夹 · {}", panel.title);
+    let title = tf(
+        format!("文件夹 · {}", panel.title),
+        format!("Folder · {}", panel.title),
+    );
     let path_text = panel.path.to_string_lossy().into_owned();
     let shown = ui
         .sheet(DIALOG_FOLDER)
@@ -2437,22 +2730,28 @@ fn folder_panel(app: &mut Launcher, ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.text(path_text.as_str()).text_sm().muted().truncate();
             ui.row().w_fill().gap(8.0).children(|ui| {
-                if ui.button("在资源管理器中打开").outline().small().clicked() {
+                if ui
+                    .button(t("在资源管理器中打开", "Open in Explorer"))
+                    .outline()
+                    .small()
+                    .clicked()
+                {
                     open_dir = Some(panel.path.clone());
                 }
-                if ui.button("刷新").outline().small().clicked() {
+                if ui.button(t("刷新", "Refresh")).outline().small().clicked() {
                     refresh = true;
                 }
             });
             if panel.loading {
                 ui.row().gap(8.0).items_center().children(|ui| {
                     ui.spinner();
-                    ui.text("正在读取…").muted();
+                    ui.text(t("正在读取…", "Reading…")).muted();
                 });
             } else if let Some(error) = panel.error.as_deref() {
                 ui.alert(error).danger();
             } else if panel.entries.is_empty() {
-                ui.empty("空文件夹").icon(IconName::Folder);
+                ui.empty(t("空文件夹", "Empty folder"))
+                    .icon(IconName::Folder);
             } else {
                 ui.scroll().fill().children(|ui| {
                     for (index, entry) in panel.entries.iter().enumerate() {
@@ -2477,7 +2776,7 @@ fn folder_panel(app: &mut Launcher, ui: &mut Ui<'_>) {
                 });
             }
             ui.row().w_fill().justify_end().children(|ui| {
-                if ui.button("关闭").primary().clicked() {
+                if ui.button(t("关闭", "Close")).primary().clicked() {
                     close = true;
                 }
             });
@@ -2512,27 +2811,32 @@ fn folder_panel(app: &mut Launcher, ui: &mut Ui<'_>) {
     if let Some(dir) = open_dir {
         let target = dir.to_string_lossy().into_owned();
         app.run_async(ui, move || {
-            launch::start_path(&target, "", "").map(|()| String::from("已在资源管理器中打开"))
+            launch::start_path(&target, "", "")
+                .map(|()| t("已在资源管理器中打开", "Opened in Explorer").to_string())
         });
     }
     if let Some(path) = open_path {
         let target = path.to_string_lossy().into_owned();
         if let Err(reason) = launch::start_path(&target, "", "") {
-            app.report_error(format!("启动不了：{reason}"));
+            app.report_error(tf(
+                format!("启动不了：{reason}"),
+                format!("Could not launch: {reason}"),
+            ));
         }
     }
 }
 
-/// FAB 菜单/列表里的一行：左对齐图标、名称、可选说明与尾部图标；点击可用。
+/// FAB 菜单/列表里的一行：左对齐图标（可选）、名称、可选说明与尾部图标；点击可用。
 fn fab_row(
     ui: &mut Ui<'_>,
     c: &Colors,
     label: &str,
     description: Option<&str>,
-    icon: IconName,
+    icon: Option<IconName>,
     trailing: Option<IconName>,
 ) -> Response {
     let height = if description.is_some() { 46.0 } else { 34.0 };
+    let text_x = if icon.is_some() { 32.0 } else { 10.0 };
     ui.canvas(cpui::Sizing::FILL, height)
         .focusable()
         .aria_role(Role::Button)
@@ -2548,18 +2852,20 @@ fn fab_row(
                 };
                 p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, fill);
             }
-            p.icon(
-                icon,
-                Rect::new(8.0, (h - 16.0) / 2.0, 16.0, 16.0),
-                c.muted_fg,
-            );
+            if let Some(icon) = icon {
+                p.icon(
+                    icon,
+                    Rect::new(8.0, (h - 16.0) / 2.0, 16.0, 16.0),
+                    c.muted_fg,
+                );
+            }
             match description {
                 Some(desc) => {
-                    p.text(Font::ui(13.0), (32.0, 6.0), label, c.fg);
-                    p.text(Font::ui(11.0), (32.0, 24.0), desc, c.muted_fg);
+                    p.text(Font::ui(13.0), (text_x, 6.0), label, c.fg);
+                    p.text(Font::ui(11.0), (text_x, 24.0), desc, c.muted_fg);
                 }
                 None => {
-                    p.text(Font::ui(13.0), (32.0, (h - 17.0) / 2.0), label, c.fg);
+                    p.text(Font::ui(13.0), (text_x, (h - 17.0) / 2.0), label, c.fg);
                 }
             }
             if let Some(trailing) = trailing {
@@ -2572,22 +2878,24 @@ fn fab_row(
         })
 }
 
-/// 右下角的圆形添加按钮（FAB）：系统常用位置、当前运行中的窗口、添加文件、新建条目。
+/// 右下角的圆形添加按钮（FAB）：系统常用位置、当前运行中的窗口、添加文件、新建条目/页面。
 fn floating_add(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Action>) {
     let accent_fg = ui.theme().accent_foreground;
+    let max_list_h = (app.win.1 - 170.0).clamp(180.0, 360.0);
+    let mut open_now = false;
     ui.container(
         Style::row()
             .absolute()
-            .right(20.0)
-            .bottom(20.0)
-            .size(46.0, 46.0),
+            .right(12.0)
+            .bottom(12.0)
+            .size(62.0, 62.0),
     )
     .children(|ui| {
         let response = ui
-            .canvas(46.0, 46.0)
+            .canvas(62.0, 62.0)
             .focusable()
             .aria_role(Role::Button)
-            .aria_label("添加")
+            .aria_label(t("添加", "Add"))
             .paint(|p| {
                 let response = p.response();
                 let hovered = response.hovered() || response.focused();
@@ -2600,27 +2908,50 @@ fn floating_add(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut V
                 } else {
                     base
                 };
-                p.rounded(
-                    Rect::new(0.0, 5.0, 46.0, 46.0),
-                    23.0,
-                    Color::hex(0x000000).alpha(0.16),
-                );
-                p.rounded(Rect::new(0.0, 0.0, 46.0, 46.0), 23.0, fill);
-                p.icon(IconName::Plus, Rect::new(13.0, 13.0, 20.0, 20.0), accent_fg);
+                // 轻微阴影留在 62×62 画布内，不会被裁剪。
+                let black = Color::hex(0x000000);
+                for (spread, dy, alpha) in [(3.0, 4.0, 0.025), (1.0, 3.0, 0.04)] {
+                    p.rounded(
+                        Rect::new(
+                            8.0 - spread,
+                            4.0 + dy - 1.0,
+                            46.0 + spread * 2.0,
+                            46.0 + spread * 2.0,
+                        ),
+                        23.0 + spread,
+                        black.alpha(alpha),
+                    );
+                }
+                p.rounded(Rect::new(8.0, 4.0, 46.0, 46.0), 23.0, fill);
+                p.icon(IconName::Plus, Rect::new(21.0, 17.0, 20.0, 20.0), accent_fg);
             });
         let shown = ui
             .popover(&response)
             .side(Side::Top)
             .align(Align::End)
-            .w(240.0)
+            .w(250.0)
             .children(|ui| match app.fab_mode {
                 None => {
+                    if app.mode == ViewMode::Scroll
+                        && fab_row(
+                            ui,
+                            c,
+                            t("新建页面", "New page"),
+                            None,
+                            Some(IconName::FolderPlus),
+                            None,
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::NewCategory);
+                        ui.close_popover();
+                    }
                     if fab_row(
                         ui,
                         c,
-                        "系统常用",
+                        t("系统常用", "System places"),
                         None,
-                        IconName::Folder,
+                        Some(IconName::Folder),
                         Some(IconName::ChevronRight),
                     )
                     .clicked()
@@ -2631,9 +2962,9 @@ fn floating_add(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut V
                     if fab_row(
                         ui,
                         c,
-                        "运行中的窗口",
+                        t("运行中的窗口", "Running windows"),
                         None,
-                        IconName::WindowMaximize,
+                        Some(IconName::WindowMaximize),
                         Some(IconName::ChevronRight),
                     )
                     .clicked()
@@ -2646,11 +2977,29 @@ fn floating_add(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut V
                         ui.request_repaint();
                     }
                     ui.container(Style::row().w_fill().h(1.0).my(4.0).bg(c.border));
-                    if fab_row(ui, c, "添加文件", None, IconName::FilePlus, None).clicked() {
+                    if fab_row(
+                        ui,
+                        c,
+                        t("添加文件", "Add files"),
+                        None,
+                        Some(IconName::FilePlus),
+                        None,
+                    )
+                    .clicked()
+                    {
                         actions.push(Action::PickFiles);
                         ui.close_popover();
                     }
-                    if fab_row(ui, c, "新建条目", None, IconName::Plus, None).clicked() {
+                    if fab_row(
+                        ui,
+                        c,
+                        t("新建条目", "New item"),
+                        None,
+                        Some(IconName::Plus),
+                        None,
+                    )
+                    .clicked()
+                    {
                         actions.push(Action::OpenCreate {
                             section: app.section,
                             slot: None,
@@ -2659,75 +3008,95 @@ fn floating_add(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut V
                     }
                 }
                 Some(FabMode::Locations) => {
-                    if fab_row(ui, c, "返回", None, IconName::ChevronLeft, None).clicked() {
+                    if fab_row(
+                        ui,
+                        c,
+                        t("返回", "Back"),
+                        None,
+                        Some(IconName::ChevronLeft),
+                        None,
+                    )
+                    .clicked()
+                    {
                         app.fab_mode = None;
                         ui.request_repaint();
                     }
-                    for (name, path) in SHELL_LOCATIONS {
-                        let existing = app.current_section_has_path(path);
-                        let trailing = existing.then_some(IconName::Check);
-                        if fab_row(ui, c, name, None, IconName::Folder, trailing).clicked() {
-                            if existing {
-                                actions.push(Action::LocatePath {
-                                    path: path.to_string(),
-                                });
-                            } else {
-                                actions.push(Action::AddLocation {
-                                    section: app.section,
-                                    slot: None,
-                                    name,
-                                    path,
-                                });
+                    ui.scroll().w_fill().h(max_list_h).gap(2.0).children(|ui| {
+                        for (name_zh, name_en, path) in SHELL_LOCATIONS {
+                            let name = t(name_zh, name_en);
+                            let existing = app.current_section_has_path(path);
+                            let trailing = existing.then_some(IconName::Check);
+                            if fab_row(ui, c, name, None, None, trailing).clicked() {
+                                if existing {
+                                    actions.push(Action::LocatePath {
+                                        path: path.to_string(),
+                                    });
+                                } else {
+                                    actions.push(Action::AddLocation {
+                                        section: app.section,
+                                        slot: None,
+                                        name,
+                                        path,
+                                    });
+                                }
+                                ui.close_popover();
                             }
-                            ui.close_popover();
                         }
-                    }
+                    });
                 }
                 Some(FabMode::Windows) => {
-                    if fab_row(ui, c, "返回", None, IconName::ChevronLeft, None).clicked() {
+                    if fab_row(
+                        ui,
+                        c,
+                        t("返回", "Back"),
+                        None,
+                        Some(IconName::ChevronLeft),
+                        None,
+                    )
+                    .clicked()
+                    {
                         app.fab_mode = None;
                         ui.request_repaint();
                     }
                     if app.fab_windows.is_empty() {
                         ui.container(Style::row().w_fill().px(8.0).py(10.0))
                             .children(|ui| {
-                                ui.text("没有运行中的窗口").text_sm().muted();
+                                ui.text(t("没有运行中的窗口", "No running windows"))
+                                    .text_sm()
+                                    .muted();
                             });
                     } else {
                         let windows = app.fab_windows.clone();
-                        for win in windows {
-                            let existing = app.current_section_has_path(&win.path);
-                            let trailing = existing.then_some(IconName::Check);
-                            if fab_row(
-                                ui,
-                                c,
-                                &win.name,
-                                Some(&win.title),
-                                IconName::WindowMaximize,
-                                trailing,
-                            )
-                            .clicked()
-                            {
-                                if existing {
-                                    actions.push(Action::LocatePath { path: win.path });
-                                } else {
-                                    actions.push(Action::AddRunningWindow {
-                                        name: win.name,
-                                        path: win.path,
-                                    });
+                        ui.scroll().w_fill().h(max_list_h).gap(2.0).children(|ui| {
+                            for win in windows {
+                                let existing = app.current_section_has_path(&win.path);
+                                let trailing = existing.then_some(IconName::Check);
+                                if fab_row(ui, c, &win.name, Some(&win.title), None, trailing)
+                                    .clicked()
+                                {
+                                    if existing {
+                                        actions.push(Action::LocatePath { path: win.path });
+                                    } else {
+                                        actions.push(Action::AddRunningWindow {
+                                            name: win.name,
+                                            path: win.path,
+                                        });
+                                    }
+                                    ui.close_popover();
                                 }
-                                ui.close_popover();
                             }
-                        }
+                        });
                     }
                 }
             });
+        open_now = shown.is_some();
         if shown.is_none() {
             app.fab_mode = None;
             app.fab_windows.clear();
             app.fab_windows_loaded = false;
         }
     });
+    app.fab_popover_open = open_now;
 }
 
 /// 设置面板的一行：左边标题与说明，右边控件。
@@ -2741,7 +3110,7 @@ fn setting_row(
         .w_fill()
         .gap(12.0)
         .items_center()
-        .py(8.0)
+        .py(6.0)
         .children(|ui| {
             ui.column().w_fill().gap(2.0).children(|ui| {
                 ui.text(title).font_medium();
@@ -2767,8 +3136,8 @@ fn setting_group(ui: &mut Ui<'_>, title: Option<&str>, rows: impl FnOnce(&mut Ui
             .w_fill()
             .border(1.0, c.border)
             .rounded(10.0)
-            .px(14.0)
-            .py(2.0),
+            .px(12.0)
+            .py(1.0),
     )
     .children(|ui| {
         ui.column().w_fill().gap(0.0).children(rows);
@@ -2789,88 +3158,109 @@ fn switch_row(ui: &mut Ui<'_>, value: &mut bool, label: &str, disabled: bool) ->
 /// 对话框：打开状态由 CPUI 按键保存，草稿与目标留在 `Launcher` 上。
 fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     let owner_hwnd = Launcher::owner_hwnd(ui);
+    let base = app.store.base.clone();
     let mut close_edit = false;
     let mut save_edit = false;
+    let mut edit_refresh_icon = false;
     let mut edit_outcome = None;
     if let Some(edit) = app.edit.as_mut() {
         let title = match edit.target {
-            EditTarget::New { .. } => "添加条目",
-            EditTarget::Edit { .. } => "编辑条目",
+            EditTarget::New { .. } => t("添加条目", "Add item"),
+            EditTarget::Edit { .. } => t("编辑条目", "Edit item"),
         };
         edit_outcome = ui.dialog(DIALOG_EDIT).title(title).children(|ui| {
             let mut cancel = false;
             let mut save = false;
             let mut error = edit.error.clone();
-            ui.field("名称").children(|ui| {
+            ui.field(t("名称", "Name")).children(|ui| {
                 ui.text_input(&mut edit.name)
-                    .placeholder("留空则用文件名")
+                    .placeholder(t("留空则用文件名", "Defaults to file name"))
                     .autofocus();
             });
-            ui.field("路径")
+            ui.field(t("路径", "Path"))
                 .required()
                 .when_some(error.take(), |f, e| f.error(e))
                 .children(|ui| {
                     ui.text_input(&mut edit.path)
-                        .placeholder("程序、文件或文件夹");
+                        .placeholder(t("程序、文件或文件夹", "Program, file or folder"));
                 });
-            ui.field("参数").children(|ui| {
-                ui.text_input(&mut edit.args).placeholder("原样交给 shell");
+            ui.field(t("参数", "Arguments")).children(|ui| {
+                ui.text_input(&mut edit.args);
             });
-            ui.field("工作目录").children(|ui| {
+            ui.field(t("工作目录", "Working directory")).children(|ui| {
                 ui.text_input(&mut edit.working_dir)
-                    .placeholder("留空则不指定");
+                    .placeholder(t("留空则不指定", "Optional"));
             });
-            ui.field("图标")
-                .description("图片、.ico 或程序/库里的资源；留空则自动取图标")
-                .children(|ui| {
-                    ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-                        ui.text_input(&mut edit.icon)
-                            .placeholder("留空则自动取图标")
-                            .w_fill();
-                        let takes_index = store::is_icon_index_target(&edit.icon);
-                        if takes_index {
-                            ui.text("序号").text_sm().muted();
-                            ui.text_input(&mut edit.icon_index)
-                                .small()
-                                .w(52.0)
-                                .aria_label("图标序号");
-                        }
-                        if ui.button("选择…").outline().small().clicked() {
-                            ui.show_file_dialog(
-                                DIALOG_ICON,
-                                FileDialog::open_file().title("选择图标").filter(
-                                    "图片与图标",
+            ui.field(t("图标", "Icon")).children(|ui| {
+                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                    ui.text_input(&mut edit.icon)
+                        .placeholder(t("留空则自动取图标", "Automatic if empty"))
+                        .w_fill();
+                    let takes_index = store::is_icon_index_target(&edit.icon);
+                    if takes_index {
+                        ui.text(t("序号", "Index")).text_sm().muted();
+                        ui.text_input(&mut edit.icon_index)
+                            .small()
+                            .w(52.0)
+                            .aria_label(t("图标序号", "Icon index"));
+                    }
+                    if ui.button(t("选择…", "Browse…")).outline().small().clicked() {
+                        ui.show_file_dialog(
+                            DIALOG_ICON,
+                            FileDialog::open_file()
+                                .title(t("选择图标", "Choose icon"))
+                                .filter(
+                                    t("图片与图标", "Images and icons"),
                                     &["png", "ico", "exe", "dll", "cpl", "scr"],
                                 ),
-                            );
+                        );
+                    }
+                    if ui
+                        .button(t("系统图标…", "System icon…"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        let index = edit.icon_index.trim().parse().unwrap_or(0);
+                        let (start, index) = icon_picker_start(&base, &edit.icon, index);
+                        if let Some((path, picked)) =
+                            platform::pick_icon_dialog(owner_hwnd, &start, index)
+                        {
+                            edit.icon = path;
+                            edit.icon_index = picked.to_string();
                         }
-                        if ui.button("系统图标…").outline().small().clicked() {
-                            let start = edit.icon.clone();
-                            let index = edit.icon_index.trim().parse().unwrap_or(0);
-                            if let Some((path, picked)) =
-                                platform::pick_icon_dialog(owner_hwnd, &start, index)
-                            {
-                                edit.icon = path;
-                                edit.icon_index = picked.to_string();
-                            }
-                        }
-                        if ui.button("清除").outline().small().clicked() {
-                            edit.icon.clear();
-                            edit.icon_index = String::from("0");
-                        }
-                    });
+                    }
+                    if ui.button(t("清除", "Clear")).outline().small().clicked() {
+                        edit.icon.clear();
+                        edit.icon_index = String::from("0");
+                    }
+                    if ui
+                        .button(t("更新图标", "Refresh icon"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        edit_refresh_icon = true;
+                    }
                 });
-            ui.checkbox(&mut edit.run_as_admin, "以管理员身份运行");
+            });
+            ui.checkbox(
+                &mut edit.run_as_admin,
+                t("以管理员身份运行", "Run as administrator"),
+            );
             ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
-                if ui.button("取消").outline().clicked() {
+                if ui.button(t("取消", "Cancel")).outline().clicked() {
                     cancel = true;
                 }
-                if ui.button("保存").primary().clicked() {
+                if ui.button(t("保存", "Save")).primary().clicked() {
                     save = true;
                 }
             });
             (cancel, save)
         });
+    }
+    if edit_refresh_icon {
+        refresh_edit_icon(app);
     }
     if let Some((cancel, save)) = edit_outcome {
         if cancel {
@@ -2895,24 +3285,46 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     let mut rename_outcome = None;
     if let Some(rename) = app.rename.as_mut() {
         let title = match rename.target {
-            RenameTarget::Item { .. } => "重命名条目",
-            RenameTarget::Category { .. } => "重命名页面",
+            RenameTarget::Item { .. } => t("重命名条目", "Rename item"),
+            RenameTarget::Category { .. } => t("重命名页面", "Rename page"),
         };
         rename_outcome = ui.dialog(DIALOG_RENAME).title(title).children(|ui| {
             let mut cancel = false;
             let mut save = false;
             let mut error = rename.error.clone();
-            ui.field("名称")
-                .required()
-                .when_some(error.take(), |f, e| f.error(e))
-                .children(|ui| {
-                    ui.text_input(&mut rename.name).autofocus();
-                });
+            match rename.target {
+                RenameTarget::Category { .. } => {
+                    // 页面改名保持极简：只有输入框，不要「名称」标签和必填星号。
+                    let submitted = ui
+                        .text_input(&mut rename.name)
+                        .aria_label(t("页面名称", "Page name"))
+                        .autofocus()
+                        .w_fill()
+                        .submitted();
+                    if submitted {
+                        save = true;
+                    }
+                    if let Some(e) = error.take() {
+                        let danger = ui.theme().danger;
+                        ui.text(e).text_sm().text_color(danger);
+                    }
+                }
+                RenameTarget::Item { .. } => {
+                    ui.field(t("名称", "Name"))
+                        .required()
+                        .when_some(error.take(), |f, e| f.error(e))
+                        .children(|ui| {
+                            if ui.text_input(&mut rename.name).autofocus().submitted() {
+                                save = true;
+                            }
+                        });
+                }
+            }
             ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
-                if ui.button("取消").outline().clicked() {
+                if ui.button(t("取消", "Cancel")).outline().clicked() {
                     cancel = true;
                 }
-                if ui.button("保存").primary().clicked() {
+                if ui.button(t("保存", "Save")).primary().clicked() {
                     save = true;
                 }
             });
@@ -2947,10 +3359,13 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
         .join(store::DATA_DIR)
         .to_string_lossy()
         .into_owned();
-    let migrate_hint = app
-        .migrate_status
-        .clone()
-        .unwrap_or_else(|| String::from("从 CLaunch.ini 创建新页面"));
+    let migrate_hint = app.migrate_status.clone().unwrap_or_else(|| {
+        t(
+            "从 CLaunch.ini 创建新页面",
+            "Create new pages from CLaunch.ini",
+        )
+        .to_string()
+    });
     let mut settings_close = false;
     let mut theme_changed = false;
     let mut prefs_changed = false;
@@ -2963,12 +3378,14 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     let mut refresh_data = false;
     let mut check_availability = false;
     let mut claunch_pick = false;
-    let mut search_changed = false;
     let mut title_open = false;
     let mut shortcut_clear = false;
     let mut check_update = false;
     let mut download_update = false;
     let mut install_update = false;
+    let mut open_project = false;
+    let mut restart_app = false;
+    let mut exit_app = false;
     let update_hint = update_status_text(&app.update_state);
     let mut open_at_login_change: Option<bool> = None;
     let mut accent_value = app.prefs.accent.clone();
@@ -2985,7 +3402,7 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     let old_sizes = app.sizes;
     let settings_outcome = ui
         .sheet(DIALOG_SETTINGS)
-        .title("设置")
+        .title(t("设置", "Settings"))
         .side(Side::Right)
         .size(680.0)
         .children(|ui| {
@@ -2995,42 +3412,102 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
             ui.row()
                 .w_fill()
                 .h_fill()
-                .gap(20.0)
+                .gap(16.0)
                 .items_start()
+                .mx(-7.0)
+                .my(-5.0)
                 .children(|ui| {
-                    ui.column().w(140.0).gap(4.0).pt(8.0).children(|ui| {
-                        ui.sidebar_item(&mut app.settings_page, SettingsPage::Appearance, "外观")
-                            .icon(IconName::Palette);
-                        ui.sidebar_item(&mut app.settings_page, SettingsPage::Behavior, "行为")
-                            .icon(IconName::Settings);
-                        ui.sidebar_item(&mut app.settings_page, SettingsPage::Data, "数据")
-                            .icon(IconName::Database);
-                        ui.sidebar_item(&mut app.settings_page, SettingsPage::About, "关于")
-                            .icon(IconName::Info);
+                    // 右上角关闭按钮（X），底部不再放关闭按钮。
+                    let close_clicked = ui
+                        .container(
+                            Style::row()
+                                .absolute()
+                                .right(-2.0)
+                                .top(-22.0)
+                                .size(28.0, 28.0),
+                        )
+                        .children(|ui| {
+                            ui.button("")
+                                .icon(IconName::Close)
+                                .small()
+                                .ghost()
+                                .icon_only()
+                                .aria_label(t("关闭", "Close"))
+                                .tooltip(t("关闭", "Close"))
+                                .clicked()
+                        });
+                    if close_clicked {
+                        close = true;
+                    }
+                    ui.column().w(132.0).gap(3.0).pt(4.0).children(|ui| {
+                        ui.sidebar_item(
+                            &mut app.settings_page,
+                            SettingsPage::Appearance,
+                            t("外观", "Appearance"),
+                        )
+                        .icon(IconName::Palette);
+                        ui.sidebar_item(
+                            &mut app.settings_page,
+                            SettingsPage::Behavior,
+                            t("行为", "Behavior"),
+                        )
+                        .icon(IconName::Settings);
+                        ui.sidebar_item(
+                            &mut app.settings_page,
+                            SettingsPage::Data,
+                            t("数据", "Data"),
+                        )
+                        .icon(IconName::Database);
+                        ui.sidebar_item(
+                            &mut app.settings_page,
+                            SettingsPage::About,
+                            t("关于", "About"),
+                        )
+                        .icon(IconName::Info);
                     });
                     ui.column().w_fill().h_fill().gap(8.0).children(|ui| {
                         ui.scroll().fill().children(|ui| {
                             let page = app.settings_page;
                             ui.column().w_fill().gap(4.0).children(|ui| {
                                 let heading = match page {
-                                    SettingsPage::Appearance => "外观",
-                                    SettingsPage::Behavior => "行为",
-                                    SettingsPage::Data => "数据",
-                                    SettingsPage::About => "关于",
+                                    SettingsPage::Appearance => t("外观", "Appearance"),
+                                    SettingsPage::Behavior => t("行为", "Behavior"),
+                                    SettingsPage::Data => t("数据", "Data"),
+                                    SettingsPage::About => t("关于", "About"),
                                 };
                                 ui.heading(heading);
                                 match page {
                                     SettingsPage::Appearance => {
                                         setting_group(ui, None, |ui| {
-                                            setting_row(ui, "主题", None, |ui| {
+                                            setting_row(ui, t("语言", "Language"), None, |ui| {
+                                                if ui
+                                                    .segmented(&mut app.prefs.language)
+                                                    .small()
+                                                    .aria_label(t("语言", "Language"))
+                                                    .children(|group| {
+                                                        group.item(
+                                                            LanguagePref::System,
+                                                            t("跟随系统", "System"),
+                                                        );
+                                                        group.item(LanguagePref::Zh, "中文");
+                                                        group.item(LanguagePref::En, "English");
+                                                    })
+                                                {
+                                                    prefs_changed = true;
+                                                }
+                                            });
+                                            setting_row(ui, t("主题", "Theme"), None, |ui| {
                                                 if ui
                                                     .segmented(&mut app.prefs.theme)
                                                     .small()
-                                                    .aria_label("主题")
+                                                    .aria_label(t("主题", "Theme"))
                                                     .children(|group| {
-                                                        group.item(ThemePref::System, "跟随系统");
-                                                        group.item(ThemePref::Light, "浅色");
-                                                        group.item(ThemePref::Dark, "深色");
+                                                        group.item(
+                                                            ThemePref::System,
+                                                            t("跟随系统", "System"),
+                                                        );
+                                                        group.item(ThemePref::Light, t("浅色", "Light"));
+                                                        group.item(ThemePref::Dark, t("深色", "Dark"));
                                                     })
                                                 {
                                                     theme_changed = true;
@@ -3038,8 +3515,11 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             });
                                             setting_row(
                                                 ui,
-                                                "强调色",
-                                                Some("界面按钮与选中项的颜色"),
+                                                t("强调色", "Accent color"),
+                                                Some(t(
+                                                    "界面按钮与选中项的颜色",
+                                                    "Color of buttons and selections",
+                                                )),
                                                 |ui| {
                                                     ui.row().gap(6.0).items_center().children(|ui| {
                                                         for preset in &ACCENT_PRESETS {
@@ -3055,9 +3535,15 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                                 .canvas(20.0, 20.0)
                                                                 .focusable()
                                                                 .aria_role(Role::Button)
-                                                                .aria_label(format!(
-                                                                    "强调色 {}",
-                                                                    preset.label
+                                                                .aria_label(tf(
+                                                                    format!(
+                                                                        "强调色 {}",
+                                                                        preset.label
+                                                                    ),
+                                                                    format!(
+                                                                        "Accent {}",
+                                                                        preset.label
+                                                                    ),
                                                                 ));
                                                             let response = response.paint(|p| {
                                                                 let hovered =
@@ -3101,15 +3587,21 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                 },
                                             );
                                         });
-                                        setting_group(ui, Some("自定义"), |ui| {
-                                            setting_row(ui, "布局", None, |ui| {
+                                        setting_group(ui, Some(t("自定义", "Custom")), |ui| {
+                                            setting_row(ui, t("布局", "Layout"), None, |ui| {
                                                 if ui
                                                     .segmented(&mut app.prefs.layout)
                                                     .small()
-                                                    .aria_label("布局")
+                                                    .aria_label(t("布局", "Layout"))
                                                     .children(|group| {
-                                                        group.item(LayoutPref::Paged, "分页");
-                                                        group.item(LayoutPref::Scroll, "卷轴");
+                                                        group.item(
+                                                            LayoutPref::Paged,
+                                                            t("分页", "Paged"),
+                                                        );
+                                                        group.item(
+                                                            LayoutPref::Scroll,
+                                                            t("卷轴", "Scroll"),
+                                                        );
                                                     })
                                                 {
                                                     prefs_changed = true;
@@ -3117,31 +3609,37 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             });
                                             setting_row(
                                                 ui,
-                                                "图标大小",
-                                                Some("网格中图标与单元格的大小"),
+                                                t("图标大小", "Icon size"),
+                                                Some(t(
+                                                    "网格中图标与单元格的大小",
+                                                    "Size of icons and cells in the grid",
+                                                )),
                                                 |ui| {
                                                     if ui
                                                         .segmented(&mut app.prefs.icon_size)
                                                         .small()
-                                                        .aria_label("图标大小")
+                                                        .aria_label(t("图标大小", "Icon size"))
                                                         .children(|group| {
-                                                            group.item(IconSize::Small, "小");
-                                                            group.item(IconSize::Medium, "中");
-                                                            group.item(IconSize::Large, "大");
+                                                            group.item(IconSize::Small, t("小", "Small"));
+                                                            group.item(
+                                                                IconSize::Medium,
+                                                                t("中", "Medium"),
+                                                            );
+                                                            group.item(IconSize::Large, t("大", "Large"));
                                                         })
                                                     {
                                                         prefs_changed = true;
                                                     }
                                                 },
                                             );
-                                            setting_row(ui, "程序图标", None, |ui| {
+                                            setting_row(ui, t("程序图标", "App icon"), None, |ui| {
                                                 ui.row().gap(8.0).items_center().children(
                                                     |ui| {
                                                         if let Some(bitmap) = &app_icon_preview {
                                                             ui.image(bitmap).size(22.0, 22.0);
                                                         }
                                                         if ui
-                                                            .button("系统图标")
+                                                            .button(t("系统图标", "System icon"))
                                                             .outline()
                                                             .small()
                                                             .clicked()
@@ -3149,7 +3647,10 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                             app_icon_pick_system = true;
                                                         }
                                                         if ui
-                                                            .button("选择图标…")
+                                                            .button(t(
+                                                                "选择图标…",
+                                                                "Choose icon…",
+                                                            ))
                                                             .outline()
                                                             .small()
                                                             .clicked()
@@ -3158,7 +3659,7 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                         }
                                                         if has_app_icon
                                                             && ui
-                                                                .button("清除")
+                                                                .button(t("清除", "Clear"))
                                                                 .outline()
                                                                 .small()
                                                                 .clicked()
@@ -3170,10 +3671,14 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             });
                                             setting_row(
                                                 ui,
-                                                "窗口标题",
+                                                t("窗口标题", "Window title"),
                                                 Some(&window_title),
                                                 |ui| {
-                                                    if ui.button("编辑").outline().small().clicked()
+                                                    if ui
+                                                        .button(t("编辑", "Edit"))
+                                                        .outline()
+                                                        .small()
+                                                        .clicked()
                                                     {
                                                         title_open = true;
                                                     }
@@ -3182,114 +3687,160 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                         });
                                     }
                                     SettingsPage::Behavior => {
-                                        setting_group(ui, Some("启动与窗口"), |ui| {
+                                        setting_group(
+                                            ui,
+                                            Some(t("启动与窗口", "Startup & window")),
+                                            |ui| {
+                                                setting_row(
+                                                    ui,
+                                                    t("开机自启动", "Launch at login"),
+                                                    Some(t(
+                                                        "登录 Windows 后在后台启动",
+                                                        "Start in background when you sign in",
+                                                    )),
+                                                    |ui| {
+                                                        if switch_row(
+                                                            ui,
+                                                            &mut open_at_login_value,
+                                                            t("开机自启动", "Launch at login"),
+                                                            false,
+                                                        ) {
+                                                            open_at_login_change =
+                                                                Some(open_at_login_value);
+                                                        }
+                                                    },
+                                                );
+                                                setting_row(
+                                                    ui,
+                                                    t("全局快捷键", "Global hotkey"),
+                                                    None,
+                                                    |ui| {
+                                                        if app.shortcut_recording {
+                                                            ui.text(t(
+                                                                "按下快捷键…（Esc 取消，退格清除）",
+                                                                "Press a shortcut… (Esc cancels, Backspace clears)",
+                                                            ))
+                                                            .text_sm()
+                                                            .muted();
+                                                        } else {
+                                                            ui.row().gap(6.0).items_center().children(
+                                                                |ui| {
+                                                                    let label = shortcut_label_text(
+                                                                        &app.prefs.shortcut,
+                                                                    );
+                                                                    if ui
+                                                                        .button(label)
+                                                                        .outline()
+                                                                        .small()
+                                                                        .clicked()
+                                                                    {
+                                                                        app.shortcut_recording = true;
+                                                                    }
+                                                                    if !app.prefs.shortcut.is_empty()
+                                                                        && ui
+                                                                            .button(t(
+                                                                                "清除",
+                                                                                "Clear",
+                                                                            ))
+                                                                            .outline()
+                                                                            .small()
+                                                                            .clicked()
+                                                                    {
+                                                                        shortcut_clear = true;
+                                                                    }
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                                setting_row(
+                                                    ui,
+                                                    t("窗口位置", "Window placement"),
+                                                    Some(t(
+                                                        "启动时窗口出现的位置",
+                                                        "Where the window appears on startup",
+                                                    )),
+                                                    |ui| {
+                                                        if ui
+                                                            .segmented(&mut app.prefs.window_position)
+                                                            .small()
+                                                            .aria_label(t(
+                                                                "窗口位置",
+                                                                "Window placement",
+                                                            ))
+                                                            .children(|group| {
+                                                                group.item(
+                                                                    WindowPosition::Last,
+                                                                    t("上次位置", "Last position"),
+                                                                );
+                                                                group.item(
+                                                                    WindowPosition::Cursor,
+                                                                    t("指针处", "At cursor"),
+                                                                );
+                                                                group.item(
+                                                                    WindowPosition::Center,
+                                                                    t("屏幕中央", "Screen center"),
+                                                                );
+                                                            })
+                                                        {
+                                                            prefs_changed = true;
+                                                        }
+                                                    },
+                                                );
+                                                setting_row(
+                                                    ui,
+                                                    t("窗口置顶", "Always on top"),
+                                                    None,
+                                                    |ui| {
+                                                        if switch_row(
+                                                            ui,
+                                                            &mut app.store.settings.always_on_top,
+                                                            t("窗口置顶", "Always on top"),
+                                                            false,
+                                                        ) {
+                                                            top_changed = true;
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        setting_group(ui, Some(t("操作", "Actions")), |ui| {
                                             setting_row(
                                                 ui,
-                                                "开机自启动",
-                                                Some("登录 Windows 后在后台启动"),
+                                                t(
+                                                    "启动条目后最小化窗口",
+                                                    "Minimize after launch",
+                                                ),
+                                                None,
                                                 |ui| {
                                                     if switch_row(
                                                         ui,
-                                                        &mut open_at_login_value,
-                                                        "开机自启动",
+                                                        &mut app.store.settings.auto_hide,
+                                                        t(
+                                                            "启动条目后最小化窗口",
+                                                            "Minimize after launch",
+                                                        ),
                                                         false,
                                                     ) {
-                                                        open_at_login_change =
-                                                            Some(open_at_login_value);
+                                                        store_changed = true;
                                                     }
                                                 },
                                             );
-                                            setting_row(ui, "全局快捷键", None, |ui| {
-                                                if app.shortcut_recording {
-                                                    ui.text("按下快捷键…（Esc 取消，退格清除）")
-                                                        .text_sm()
-                                                        .muted();
-                                                } else {
-                                                    ui.row().gap(6.0).items_center().children(
-                                                        |ui| {
-                                                            let label = shortcut_label_text(
-                                                                &app.prefs.shortcut,
-                                                            );
-                                                            if ui
-                                                                .button(label)
-                                                                .outline()
-                                                                .small()
-                                                                .clicked()
-                                                            {
-                                                                app.shortcut_recording = true;
-                                                            }
-                                                            if !app.prefs.shortcut.is_empty()
-                                                                && ui
-                                                                    .button("清除")
-                                                                    .outline()
-                                                                    .small()
-                                                                    .clicked()
-                                                            {
-                                                                shortcut_clear = true;
-                                                            }
-                                                        },
-                                                    );
-                                                }
-                                            });
                                             setting_row(
                                                 ui,
-                                                "窗口位置",
-                                                Some("启动时窗口出现的位置"),
-                                                |ui| {
-                                                    if ui
-                                                        .segmented(&mut app.prefs.window_position)
-                                                        .small()
-                                                        .aria_label("窗口位置")
-                                                        .children(|group| {
-                                                            group.item(
-                                                                WindowPosition::Last,
-                                                                "上次位置",
-                                                            );
-                                                            group.item(
-                                                                WindowPosition::Cursor,
-                                                                "指针处",
-                                                            );
-                                                            group.item(
-                                                                WindowPosition::Center,
-                                                                "屏幕中央",
-                                                            );
-                                                        })
-                                                    {
-                                                        prefs_changed = true;
-                                                    }
-                                                },
-                                            );
-                                            setting_row(ui, "窗口置顶", None, |ui| {
-                                                if switch_row(
-                                                    ui,
-                                                    &mut app.store.settings.always_on_top,
-                                                    "窗口置顶",
-                                                    false,
-                                                ) {
-                                                    top_changed = true;
-                                                }
-                                            });
-                                        });
-                                        setting_group(ui, Some("操作"), |ui| {
-                                            setting_row(ui, "启动条目后最小化窗口", None, |ui| {
-                                                if switch_row(
-                                                    ui,
-                                                    &mut app.store.settings.auto_hide,
-                                                    "启动条目后最小化窗口",
-                                                    false,
-                                                ) {
-                                                    store_changed = true;
-                                                }
-                                            });
-                                            setting_row(
-                                                ui,
-                                                "滚轮切换页面",
-                                                Some("开启后滚轮切页，Shift+滚轮滚动；关闭时相反"),
+                                                t("滚轮切换页面", "Wheel switches pages"),
+                                                Some(t(
+                                                    "仅分页布局：开启后滚轮切页，Shift+滚轮滚动；关闭时相反",
+                                                    "Paged layout only: wheel switches pages, Shift+wheel scrolls; reversed when off",
+                                                )),
                                                 |ui| {
                                                     if switch_row(
                                                         ui,
                                                         &mut app.prefs.wheel_pages,
-                                                        "滚轮切换页面",
+                                                        t(
+                                                            "滚轮切换页面",
+                                                            "Wheel switches pages",
+                                                        ),
                                                         false,
                                                     ) {
                                                         prefs_changed = true;
@@ -3297,76 +3848,69 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                 },
                                             );
                                         });
-                                        setting_group(ui, Some("后台与性能"), |ui| {
-                                            setting_row(ui, "关闭后在托盘运行", None, |ui| {
-                                                if switch_row(
+                                        setting_group(
+                                            ui,
+                                            Some(t("后台与性能", "Background & performance")),
+                                            |ui| {
+                                                setting_row(
                                                     ui,
-                                                    &mut background_value,
-                                                    "关闭后在托盘运行",
-                                                    false,
-                                                ) && !background_value
-                                                {
-                                                    tray_only_value = false;
-                                                }
-                                            });
-                                            setting_row(ui, "不在任务栏显示", None, |ui| {
-                                                let disabled = !background_value;
-                                                if switch_row(
+                                                    t("关闭后在托盘运行", "Run in tray on close"),
+                                                    None,
+                                                    |ui| {
+                                                        if switch_row(
+                                                            ui,
+                                                            &mut background_value,
+                                                            t(
+                                                                "关闭后在托盘运行",
+                                                                "Run in tray on close",
+                                                            ),
+                                                            false,
+                                                        ) && !background_value
+                                                        {
+                                                            tray_only_value = false;
+                                                        }
+                                                    },
+                                                );
+                                                setting_row(
                                                     ui,
-                                                    &mut tray_only_value,
-                                                    "不在任务栏显示",
-                                                    disabled,
-                                                ) {
-                                                    // 值已经写进 tray_only_value。
-                                                }
-                                            });
-                                        });
-                                        setting_group(ui, Some("搜索"), |ui| {
-                                            setting_row(
-                                                ui,
-                                                "搜索路径",
-                                                Some("匹配名称之外的保存路径"),
-                                                |ui| {
-                                                    if switch_row(
-                                                        ui,
-                                                        &mut app.prefs.search.path,
-                                                        "搜索路径",
-                                                        false,
-                                                    ) {
-                                                        prefs_changed = true;
-                                                        search_changed = true;
-                                                    }
-                                                },
-                                            );
-                                            setting_row(
-                                                ui,
-                                                "搜索参数",
-                                                Some("同时匹配启动参数"),
-                                                |ui| {
-                                                    if switch_row(
-                                                        ui,
-                                                        &mut app.prefs.search.args,
-                                                        "搜索参数",
-                                                        false,
-                                                    ) {
-                                                        prefs_changed = true;
-                                                        search_changed = true;
-                                                    }
-                                                },
-                                            );
-                                        });
+                                                    t("不在任务栏显示", "Hide from taskbar"),
+                                                    None,
+                                                    |ui| {
+                                                        let disabled = !background_value;
+                                                        if switch_row(
+                                                            ui,
+                                                            &mut tray_only_value,
+                                                            t(
+                                                                "不在任务栏显示",
+                                                                "Hide from taskbar",
+                                                            ),
+                                                            disabled,
+                                                        ) {}
+                                                    },
+                                                );
+                                            },
+                                        );
                                     }
                                     SettingsPage::Data => {
-                                        setting_group(ui, Some("路径"), |ui| {
+                                        setting_group(ui, Some(t("路径", "Paths")), |ui| {
                                             setting_row(
                                                 ui,
-                                                "新条目使用绝对路径",
-                                                Some("新条目保存完整路径，而不是相对于启动器的路径"),
+                                                t(
+                                                    "新条目使用绝对路径",
+                                                    "Use absolute paths for new items",
+                                                ),
+                                                Some(t(
+                                                    "新条目保存完整路径，而不是相对于启动器的路径",
+                                                    "Store full paths for new items instead of paths relative to the launcher",
+                                                )),
                                                 |ui| {
                                                     if switch_row(
                                                         ui,
                                                         &mut app.store.settings.absolute_paths,
-                                                        "新条目使用绝对路径",
+                                                        t(
+                                                            "新条目使用绝对路径",
+                                                            "Use absolute paths for new items",
+                                                        ),
                                                         false,
                                                     ) {
                                                         store_changed = true;
@@ -3374,35 +3918,43 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                     }
                                                 },
                                             );
-                                            setting_row(ui, "转换所有路径", None, |ui| {
-                                                ui.row().gap(8.0).children(|ui| {
-                                                    if ui
-                                                        .button("转为绝对")
-                                                        .outline()
-                                                        .small()
-                                                        .clicked()
-                                                    {
-                                                        convert_paths = Some(true);
-                                                    }
-                                                    if ui
-                                                        .button("转为便携")
-                                                        .outline()
-                                                        .small()
-                                                        .clicked()
-                                                    {
-                                                        convert_paths = Some(false);
-                                                    }
-                                                });
-                                            });
-                                        });
-                                        setting_group(ui, Some("数据"), |ui| {
                                             setting_row(
                                                 ui,
-                                                "刷新",
-                                                Some("应用对数据文件的手工修改"),
+                                                t("转换所有路径", "Convert all paths"),
+                                                None,
+                                                |ui| {
+                                                    ui.row().gap(8.0).children(|ui| {
+                                                        if ui
+                                                            .button(t("转为绝对", "To absolute"))
+                                                            .outline()
+                                                            .small()
+                                                            .clicked()
+                                                        {
+                                                            convert_paths = Some(true);
+                                                        }
+                                                        if ui
+                                                            .button(t("转为便携", "To portable"))
+                                                            .outline()
+                                                            .small()
+                                                            .clicked()
+                                                        {
+                                                            convert_paths = Some(false);
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                        });
+                                        setting_group(ui, Some(t("数据", "Data")), |ui| {
+                                            setting_row(
+                                                ui,
+                                                t("刷新", "Reload"),
+                                                Some(t(
+                                                    "应用对数据文件的手工修改",
+                                                    "Apply manual edits to the data file",
+                                                )),
                                                 |ui| {
                                                     if ui
-                                                        .button("刷新")
+                                                        .button(t("刷新", "Reload"))
                                                         .outline()
                                                         .small()
                                                         .clicked()
@@ -3413,11 +3965,14 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             );
                                             setting_row(
                                                 ui,
-                                                "数据目录",
+                                                t("数据目录", "Data folder"),
                                                 Some(&data_dir),
                                                 |ui| {
                                                     if ui
-                                                        .button("打开所在文件夹…")
+                                                        .button(t(
+                                                            "打开所在文件夹…",
+                                                            "Open folder…",
+                                                        ))
                                                         .outline()
                                                         .small()
                                                         .clicked()
@@ -3428,11 +3983,14 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             );
                                             setting_row(
                                                 ui,
-                                                "图标",
-                                                Some("重新从文件提取每个自动生成的图标"),
+                                                t("图标", "Icons"),
+                                                Some(t(
+                                                    "重新从文件提取每个自动生成的图标",
+                                                    "Re-extract every generated icon from its file",
+                                                )),
                                                 |ui| {
                                                     if ui
-                                                        .button("更新图标")
+                                                        .button(t("更新图标", "Update icons"))
                                                         .outline()
                                                         .small()
                                                         .clicked()
@@ -3443,11 +4001,17 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             );
                                             setting_row(
                                                 ui,
-                                                "检查可用性",
-                                                Some("检查所有条目的文件或文件夹是否存在"),
+                                                t("检查可用性", "Check availability"),
+                                                Some(t(
+                                                    "检查所有条目的文件或文件夹是否存在",
+                                                    "Check that every item's file or folder exists",
+                                                )),
                                                 |ui| {
                                                     if ui
-                                                        .button("检查可用性")
+                                                        .button(t(
+                                                            "检查可用性",
+                                                            "Check availability",
+                                                        ))
                                                         .outline()
                                                         .small()
                                                         .clicked()
@@ -3458,11 +4022,14 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             );
                                             setting_row(
                                                 ui,
-                                                "从 CLaunch 迁移",
+                                                t("从 CLaunch 迁移", "Migrate from CLaunch"),
                                                 Some(&migrate_hint),
                                                 |ui| {
                                                     if ui
-                                                        .button("选择 CLaunch.ini…")
+                                                        .button(t(
+                                                            "选择 CLaunch.ini…",
+                                                            "Choose CLaunch.ini…",
+                                                        ))
                                                         .outline()
                                                         .small()
                                                         .clicked()
@@ -3478,16 +4045,32 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                             setting_row(
                                                 ui,
                                                 "Rust Launcher",
-                                                Some(&format!("版本 {}", env!("CARGO_PKG_VERSION"))),
+                                                Some(&tf(
+                                                    format!("版本 {}", env!("CARGO_PKG_VERSION")),
+                                                    format!("Version {}", env!("CARGO_PKG_VERSION")),
+                                                )),
                                                 |ui| {
-                                                    ui.badge("MIT");
+                                                    if ui
+                                                        .button("github.com/canwdev/rust-launcher")
+                                                        .link()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        open_project = true;
+                                                    }
                                                 },
                                             );
-                                            setting_row(ui, "更新", Some(&update_hint), |ui| {
-                                                match &app.update_state {
+                                            setting_row(
+                                                ui,
+                                                t("更新", "Updates"),
+                                                Some(&update_hint),
+                                                |ui| match &app.update_state {
                                                     UpdateState::Found(info) => {
                                                         if ui
-                                                            .button(format!("下载 v{}", info.version))
+                                                            .button(tf(
+                                                                format!("下载 v{}", info.version),
+                                                                format!("Download v{}", info.version),
+                                                            ))
                                                             .primary()
                                                             .small()
                                                             .clicked()
@@ -3497,7 +4080,10 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                     }
                                                     UpdateState::Ready(_) => {
                                                         if ui
-                                                            .button("重启并更新")
+                                                            .button(t(
+                                                                "重启并更新",
+                                                                "Restart & update",
+                                                            ))
                                                             .primary()
                                                             .small()
                                                             .clicked()
@@ -3507,14 +4093,17 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                     }
                                                     UpdateState::Checking => {
                                                         let _ = ui
-                                                            .button("检查中…")
+                                                            .button(t("检查中…", "Checking…"))
                                                             .outline()
                                                             .small()
                                                             .disabled(true);
                                                     }
                                                     UpdateState::Downloading { version } => {
                                                         let _ = ui
-                                                            .button(format!("下载中 v{version}…"))
+                                                            .button(tf(
+                                                                format!("下载中 v{version}…"),
+                                                                format!("Downloading v{version}…"),
+                                                            ))
                                                             .outline()
                                                             .small()
                                                             .disabled(true);
@@ -3523,7 +4112,10 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                     | UpdateState::Latest
                                                     | UpdateState::Failed(_) => {
                                                         if ui
-                                                            .button("检查更新")
+                                                            .button(t(
+                                                                "检查更新",
+                                                                "Check for updates",
+                                                            ))
                                                             .outline()
                                                             .small()
                                                             .clicked()
@@ -3531,24 +4123,34 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
                                                             check_update = true;
                                                         }
                                                     }
-                                                }
-                                            });
-                                            setting_row(
-                                                ui,
-                                                "界面",
-                                                Some("Rust + CPUI，CPU 光栅化，无 WebView"),
-                                                |_ui| {},
+                                                },
                                             );
-                                            setting_row(ui, "数据", Some(&data_dir), |_ui| {});
+                                            ui.row()
+                                                .w_fill()
+                                                .gap(8.0)
+                                                .py(8.0)
+                                                .children(|ui| {
+                                                    if ui
+                                                        .button(t("重启", "Restart"))
+                                                        .outline()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        restart_app = true;
+                                                    }
+                                                    if ui
+                                                        .button(t("退出", "Exit"))
+                                                        .outline()
+                                                        .small()
+                                                        .clicked()
+                                                    {
+                                                        exit_app = true;
+                                                    }
+                                                });
                                         });
                                     }
                                 }
                             });
-                        });
-                        ui.row().w_fill().justify_end().children(|ui| {
-                            if ui.button("关闭").primary().clicked() {
-                                close = true;
-                            }
                         });
                     });
                 });
@@ -3559,6 +4161,7 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     }
     if settings_close || ui.dialog_dismissed(DIALOG_SETTINGS) {
         ui.close_dialog(DIALOG_SETTINGS);
+        ui.clear_focus();
     }
     if accent_clicked {
         app.prefs.accent = accent_value;
@@ -3568,8 +4171,14 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
         && let Some(on) = open_at_login_change
     {
         match platform::set_open_at_login(on) {
-            Ok(()) => app.open_at_login = on,
-            Err(reason) => app.report_error(format!("开机自启动设置失败：{reason}")),
+            Ok(()) => {
+                app.open_at_login = on;
+                app.notify_success(t("开机自启动已更新", "Launch at login updated").to_string());
+            }
+            Err(reason) => app.report_error(tf(
+                format!("开机自启动设置失败：{reason}"),
+                format!("Failed to update launch at login: {reason}"),
+            )),
         }
     }
     if background_value != app.store.settings.background_on_close {
@@ -3602,22 +4211,31 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
         if app.sizes != old_sizes {
             app.grid = Grid::new(app.win.0, app.sizes);
         }
-        if search_changed {
-            app.on_query_changed();
-        }
+        i18n::set(app.prefs.language.resolve());
         app.save_prefs();
+        ui.request_repaint();
     }
-    if absolute_changed && let Err(reason) = app.store.save() {
-        app.report_error(format!("保存失败：{reason}"));
+    if absolute_changed {
+        if app.persist
+            && let Err(reason) = app.store.save()
+        {
+            app.report_error(tf(
+                format!("保存失败：{reason}"),
+                format!("Save failed: {reason}"),
+            ));
+        } else {
+            app.notify_success(t("已保存设置", "Settings saved").to_string());
+        }
     }
     if let Some(absolute) = convert_paths {
         app.store.convert_paths(absolute);
         app.sources.borrow_mut().clear();
-        app.persist_status(if absolute {
-            String::from("已把路径转换为绝对路径")
+        let message = if absolute {
+            t("已把路径转换为绝对路径", "Converted paths to absolute").to_string()
         } else {
-            String::from("已把路径转换为便携路径")
-        });
+            t("已把路径转换为便携路径", "Converted paths to portable").to_string()
+        };
+        app.persist_toast(message);
     }
     if refresh_data {
         app.refresh_data();
@@ -3630,11 +4248,19 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     }
     if open_data_dir {
         let dir = app.store.base.join(store::DATA_DIR);
-        let _ = std::fs::create_dir_all(&dir);
-        let target = dir.to_string_lossy().into_owned();
-        app.run_async(ui, move || {
-            platform::open_containing(&target, 0).map(|()| String::from("已打开数据目录"))
-        });
+        let open_dir = std::fs::create_dir_all(&dir);
+        if let Err(error) = open_dir {
+            app.report_error(tf(
+                format!("打开数据目录失败：{error}"),
+                format!("Failed to open data folder: {error}"),
+            ));
+        } else {
+            let target = dir.to_string_lossy().into_owned();
+            app.run_async(ui, move || {
+                platform::open_containing(&target, 0)
+                    .map(|()| t("已打开数据目录", "Opened the data folder").to_string())
+            });
+        }
     }
     if check_update {
         app.start_update_check(ui);
@@ -3649,8 +4275,8 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             DIALOG_CLAUNCH,
             FileDialog::open_file()
-                .title("选择 CLaunch.ini")
-                .filter("CLaunch 配置", &["ini"]),
+                .title(t("选择 CLaunch.ini", "Choose CLaunch.ini"))
+                .filter(t("CLaunch 配置", "CLaunch configuration"), &["ini"]),
         );
     }
     if app_icon_clear {
@@ -3660,16 +4286,36 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
         ui.show_file_dialog(
             DIALOG_APP_ICON,
             FileDialog::open_file()
-                .title("选择程序图标")
-                .filter("图片与图标", &["png", "ico", "exe", "dll", "cpl", "scr"]),
+                .title(t("选择程序图标", "Choose app icon"))
+                .filter(
+                    t("图片与图标", "Images and icons"),
+                    &["png", "ico", "exe", "dll", "cpl", "scr"],
+                ),
         );
     }
     if app_icon_pick_system {
-        let start = desktop::resolve_pref_path(&app.store.base, &app.prefs.app_icon);
-        let start = start.to_string_lossy().into_owned();
-        if let Some((path, index)) = platform::pick_icon_dialog(owner_hwnd, &start, 0) {
-            app.set_app_icon_from_file(Path::new(&path), index);
+        let (start, index) = icon_picker_start(&app.store.base, &app.prefs.app_icon, 0);
+        if let Some((path, picked)) = platform::pick_icon_dialog(owner_hwnd, &start, index) {
+            app.set_app_icon_from_file(Path::new(&path), picked);
         }
+    }
+    if open_project {
+        let url = format!("https://github.com/{}", updater::REPO);
+        app.run_async(ui, move || {
+            launch::start_path(&url, "", "")
+                .map(|()| t("已打开 GitHub 项目", "Opened the GitHub project").to_string())
+        });
+    }
+    if restart_app {
+        app.save_prefs();
+        match platform::restart_self() {
+            Ok(()) => ui.quit(),
+            Err(reason) => app.report_error(reason),
+        }
+    }
+    if exit_app {
+        app.save_prefs();
+        ui.quit();
     }
     if title_open {
         app.title_dialog = Some(TitleState {
@@ -3688,24 +4334,32 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     let mut save_title = false;
     let mut title_outcome = None;
     if let Some(title) = app.title_dialog.as_mut() {
-        title_outcome = ui.dialog(DIALOG_TITLE).title("窗口标题").children(|ui| {
-            let mut cancel = false;
-            let mut ok = false;
-            ui.field("标题").children(|ui| {
-                ui.text_input(&mut title.draft)
-                    .placeholder(prefs::APP_TITLE)
-                    .autofocus();
+        title_outcome = ui
+            .dialog(DIALOG_TITLE)
+            .title(t("窗口标题", "Window title"))
+            .children(|ui| {
+                let mut cancel = false;
+                let mut ok = false;
+                ui.field(t("标题", "Title")).children(|ui| {
+                    if ui
+                        .text_input(&mut title.draft)
+                        .placeholder(prefs::APP_TITLE)
+                        .autofocus()
+                        .submitted()
+                    {
+                        ok = true;
+                    }
+                });
+                ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
+                    if ui.button(t("取消", "Cancel")).outline().clicked() {
+                        cancel = true;
+                    }
+                    if ui.button(t("确定", "OK")).primary().clicked() {
+                        ok = true;
+                    }
+                });
+                (cancel, ok)
             });
-            ui.row().w_fill().gap(8.0).justify_end().children(|ui| {
-                if ui.button("取消").outline().clicked() {
-                    cancel = true;
-                }
-                if ui.button("确定").primary().clicked() {
-                    ok = true;
-                }
-            });
-            (cancel, ok)
-        });
     }
     if let Some((cancel, ok)) = title_outcome {
         if cancel {
@@ -3735,18 +4389,24 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
     if let Some(confirm) = &app.confirm {
         let (title, description) = match confirm {
             Confirm::Item { name, .. } => (
-                String::from("删除条目？"),
-                format!("「{name}」会从所有页面移除，磁盘上的文件不会删除。"),
+                t("删除条目？", "Delete item?").to_string(),
+                tf(
+                    format!("「{name}」会从所有页面移除，磁盘上的文件不会删除。"),
+                    format!("“{name}” will be removed from all pages. Files on disk are kept."),
+                ),
             ),
             Confirm::Category { name, .. } => (
-                String::from("删除页面？"),
-                format!("「{name}」和它里面的条目会一并移除，磁盘上的文件不会删除。"),
+                t("删除页面？", "Delete page?").to_string(),
+                tf(
+                    format!("「{name}」和它里面的条目会一并移除，磁盘上的文件不会删除。"),
+                    format!("“{name}” and its items will be removed. Files on disk are kept."),
+                ),
             ),
         };
         confirmed = ui
             .alert_dialog(DIALOG_CONFIRM, title)
             .description(description)
-            .confirm("删除")
+            .confirm(t("删除", "Delete"))
             .danger()
             .confirmed();
     }
@@ -3755,16 +4415,80 @@ fn dialogs(app: &mut Launcher, ui: &mut Ui<'_>) {
             Some(Confirm::Item { guid, name }) if app.store.remove_item(&guid) => {
                 app.sources.borrow_mut().remove(&guid);
                 app.fix_selection();
-                app.persist_status(format!("已删除「{name}」"));
+                app.persist_status(tf(format!("已删除「{name}」"), format!("Deleted “{name}”")));
             }
             Some(Confirm::Category { index, name }) if app.store.remove_category(index) => {
                 app.fix_selection();
-                app.persist_status(format!("已删除页面「{name}」"));
+                app.persist_status(tf(
+                    format!("已删除页面「{name}」"),
+                    format!("Deleted page “{name}”"),
+                ));
             }
             _ => {}
         }
     } else if app.confirm.is_some() && !ui.is_dialog_open(DIALOG_CONFIRM) {
         app.confirm = None;
+    }
+}
+
+/// 系统图标对话框的初始文件：当前图标是可取序号的资源且存在就用它，否则用系统 shell32.dll。
+fn icon_picker_start(base: &Path, icon: &str, index: i32) -> (String, i32) {
+    let trimmed = icon.trim();
+    if !trimmed.is_empty() && store::is_icon_index_target(trimmed) {
+        let path = desktop::resolve_pref_path(base, trimmed);
+        if path.is_file() {
+            return (path.to_string_lossy().into_owned(), index);
+        }
+    }
+    (platform::default_icon_file(), 0)
+}
+
+/// 编辑条目对话框里的「更新图标」：按快捷方式优先、目标其次的顺序重抽并写进缓存。
+fn refresh_edit_icon(app: &mut Launcher) {
+    let Some(edit) = app.edit.as_ref() else {
+        return;
+    };
+    let (guid, draft_path) = match &edit.target {
+        EditTarget::Edit { guid } => (Some(guid.clone()), String::new()),
+        EditTarget::New { .. } => (None, edit.path.clone()),
+    };
+    let (link, path) = if let Some(guid) = guid {
+        match app.store.item(&guid) {
+            Some(item) => (item.link.clone(), item.path.clone()),
+            None => (String::new(), draft_path),
+        }
+    } else {
+        (String::new(), draft_path)
+    };
+    let source = if !link.trim().is_empty() {
+        let file = app.store.resolve(&link);
+        file.exists().then_some(file)
+    } else {
+        None
+    }
+    .or_else(|| {
+        (!path.trim().is_empty())
+            .then(|| app.store.resolve(&path))
+            .filter(|file| file.exists())
+    });
+    let Some(source) = source else {
+        app.report_error(
+            t("这个条目没有可取图标的来源", "No icon source for this item").to_string(),
+        );
+        return;
+    };
+    match crate::icons::export_cached_icon(&app.store.base, &source) {
+        Ok(stored) => {
+            if let Some(edit) = app.edit.as_mut() {
+                edit.icon = stored;
+                edit.icon_index = String::from("0");
+            }
+            app.notify_success(t("已更新图标", "Icon updated").to_string());
+        }
+        Err(reason) => app.report_error(tf(
+            format!("更新图标失败：{reason}"),
+            format!("Failed to update icon: {reason}"),
+        )),
     }
 }
 
@@ -3776,7 +4500,7 @@ fn finish_edit(app: &mut Launcher) -> bool {
     let path = edit.path.trim().to_string();
     if path.is_empty() {
         let mut retry = edit;
-        retry.error = Some(String::from("请填写路径"));
+        retry.error = Some(t("请填写路径", "Please enter a path").to_string());
         app.edit = Some(retry);
         return false;
     }
@@ -3795,7 +4519,8 @@ fn finish_edit(app: &mut Launcher) -> bool {
         Ok(index) => index,
         Err(_) if !index_text.is_empty() => {
             let mut retry = edit;
-            retry.error = Some(String::from("图标序号必须是整数"));
+            retry.error =
+                Some(t("图标序号必须是整数", "Icon index must be an integer").to_string());
             app.edit = Some(retry);
             return false;
         }
@@ -3814,7 +4539,7 @@ fn finish_edit(app: &mut Launcher) -> bool {
     } else if raw_icon == old_icon && icon_index == 0 {
         // 没改过图标字段就原样保留（包括 mygo 生成的 cached-icons 路径）。
         raw_icon.clone()
-    } else if raw_icon.contains("custom-icons") {
+    } else if raw_icon.contains("custom-icons") || raw_icon.contains("cached-icons") {
         raw_icon.clone()
     } else {
         let source = app.store.resolve(&raw_icon);
@@ -3832,7 +4557,7 @@ fn finish_edit(app: &mut Launcher) -> bool {
         EditTarget::Edit { guid } => {
             let guid = guid.clone();
             let Some(item) = app.store.apps.get_mut(&guid) else {
-                app.status = String::from("这个条目已经不在了");
+                app.status = t("这个条目已经不在了", "This item no longer exists").to_string();
                 return true;
             };
             if item.path != path {
@@ -3846,12 +4571,12 @@ fn finish_edit(app: &mut Launcher) -> bool {
             item.run_as_admin = edit.run_as_admin;
             app.sources.borrow_mut().remove(&guid);
             app.missing.remove(&guid);
-            app.persist_status(format!("已更新 {name}"));
+            app.persist_status(tf(format!("已更新 {name}"), format!("Updated {name}")));
         }
         EditTarget::New { section, slot } => {
             let section = *section;
             if section >= app.store.categories.len() {
-                app.status = String::from("目标页面已经不在了");
+                app.status = t("目标页面已经不在了", "Target page no longer exists").to_string();
                 return true;
             }
             let item = AppItem {
@@ -3896,9 +4621,13 @@ fn finish_edit(app: &mut Launcher) -> bool {
             if let Some(cell) = placed {
                 app.sel = Some(cell);
                 app.fix_selection();
-                app.persist_status(format!("已添加 {name}"));
+                app.persist_status(tf(format!("已添加 {name}"), format!("Added {name}")));
             } else {
-                app.status = String::from("添加失败：目标位置不可用");
+                app.status = t(
+                    "添加失败：目标位置不可用",
+                    "Add failed: target is unavailable",
+                )
+                .to_string();
             }
         }
     }
@@ -3913,22 +4642,25 @@ fn finish_rename(app: &mut Launcher) -> bool {
     let name = rename.name.trim().to_string();
     if name.is_empty() {
         let mut retry = rename;
-        retry.error = Some(String::from("名称不能为空"));
+        retry.error = Some(t("名称不能为空", "Name cannot be empty").to_string());
         app.rename = Some(retry);
         return false;
     }
     match rename.target {
         RenameTarget::Item { guid } => {
             let Some(item) = app.store.apps.get_mut(&guid) else {
-                app.status = String::from("这个条目已经不在了");
+                app.status = t("这个条目已经不在了", "This item no longer exists").to_string();
                 return true;
             };
             item.name = name.clone();
-            app.persist_status(format!("已重命名 {name}"));
+            app.persist_status(tf(format!("已重命名 {name}"), format!("Renamed to {name}")));
         }
         RenameTarget::Category { index } => {
             if app.store.rename_category(index, &name) {
-                app.persist_status(format!("已重命名页面「{name}」"));
+                app.persist_status(tf(
+                    format!("已重命名页面「{name}」"),
+                    format!("Renamed page to “{name}”"),
+                ));
             }
         }
     }
@@ -3981,13 +4713,14 @@ fn top_bar(
     app: &mut Launcher,
     ui: &mut Ui<'_>,
     c: &Colors,
-    actions: &mut Vec<Action>,
+    _actions: &mut Vec<Action>,
 ) -> Option<Response> {
-    let mut add_page = false;
     let mut query_changed = false;
     let mut search_response = None;
     let show_input = app.search_active || !app.query.is_empty();
-    let search_w = (app.win.0 * 0.34).clamp(180.0, 320.0);
+    let search_w = (app.win.0 * 0.28).clamp(150.0, 280.0);
+    let title = app.window_title();
+    let icon = app.window_icon.clone();
     ui.container(
         Style::row()
             .w_fill()
@@ -4000,16 +4733,23 @@ fn top_bar(
     )
     .drag_window()
     .children(|ui| {
-        ui.row().gap(10.0).items_center().children(|ui| {
+        ui.row().gap(9.0).items_center().children(|ui| {
+            ui.image(&icon).size(22.0, 22.0);
+            ui.text(title.as_str())
+                .text_size(13.5)
+                .font_medium()
+                .text_color(c.fg);
+        });
+        ui.row().gap(8.0).items_center().children(|ui| {
             if show_input {
                 let response = ui
                     .text_input(&mut app.query)
                     .small()
                     .w(search_w)
                     .icon(IconName::Search)
-                    .placeholder("搜索")
+                    .placeholder(t("搜索", "Search"))
                     .clearable()
-                    .aria_label("搜索")
+                    .aria_label(t("搜索", "Search"))
                     .response();
                 if response.changed() {
                     query_changed = true;
@@ -4024,50 +4764,26 @@ fn top_bar(
                 search_response = Some(response);
             } else {
                 let icon = ui
-                    .button("搜索")
+                    .button(t("搜索", "Search"))
                     .icon(IconName::Search)
                     .small()
                     .ghost()
                     .icon_only()
-                    .aria_label("搜索")
-                    .tooltip("搜索 (Ctrl+F)")
+                    .aria_label(t("搜索", "Search"))
+                    .tooltip(t("搜索 (Ctrl+F)", "Search (Ctrl+F)"))
                     .response();
                 if icon.clicked() {
                     app.activate_search();
                     ui.request_repaint();
                 }
             }
-            if !app.status.is_empty() {
-                let base = if show_input { search_w } else { 44.0 };
-                let status_w = (app.win.0 - base - 360.0).max(0.0);
-                if status_w >= 60.0 {
-                    ui.text(app.status.as_str())
-                        .text_size(11.0)
-                        .text_color(c.muted_fg)
-                        .truncate()
-                        .w(status_w);
-                }
-            }
-        });
-        ui.row().gap(8.0).items_center().children(|ui| {
-            if ui
-                .button("新建页面")
-                .icon(IconName::Plus)
-                .small()
-                .ghost()
-                .icon_only()
-                .tooltip("新建页面")
-                .clicked()
-            {
-                add_page = true;
-            }
             let gear = ui
-                .button("设置")
+                .button(t("设置", "Settings"))
                 .icon(IconName::Settings)
                 .small()
                 .ghost()
                 .icon_only()
-                .tooltip("设置")
+                .tooltip(t("设置", "Settings"))
                 .response();
             if gear.clicked() {
                 app.refresh_open_at_login();
@@ -4076,24 +4792,28 @@ fn top_bar(
             // 自绘窗口的控制按钮（参考 Winc 的标题栏）。
             if !app.prefs.tray_only
                 && ui
-                    .button("最小化窗口")
+                    .button(t("最小化窗口", "Minimize"))
                     .icon(IconName::Minus)
                     .small()
                     .ghost()
                     .icon_only()
-                    .aria_label("最小化窗口")
-                    .tooltip("最小化")
+                    .aria_label(t("最小化窗口", "Minimize"))
+                    .tooltip(t("最小化", "Minimize"))
                     .clicked()
             {
                 ui.minimize_window();
             }
             let maximized = ui.window_maximized();
             let maximize_label = if maximized {
-                "还原窗口"
+                t("还原窗口", "Restore")
             } else {
-                "最大化窗口"
+                t("最大化窗口", "Maximize")
             };
-            let maximize_tip = if maximized { "还原" } else { "最大化" };
+            let maximize_tip = if maximized {
+                t("还原", "Restore")
+            } else {
+                t("最大化", "Maximize")
+            };
             if ui
                 .button(maximize_label)
                 .icon(IconName::WindowMaximize)
@@ -4108,13 +4828,13 @@ fn top_bar(
                 ui.set_window_maximized(!maximized);
             }
             if ui
-                .button("关闭窗口")
+                .button(t("关闭窗口", "Close"))
                 .icon(IconName::Close)
                 .small()
                 .ghost()
                 .icon_only()
-                .aria_label("关闭窗口")
-                .tooltip("关闭")
+                .aria_label(t("关闭窗口", "Close"))
+                .tooltip(t("关闭", "Close"))
                 .clicked()
             {
                 ui.request_close();
@@ -4124,25 +4844,26 @@ fn top_bar(
     if query_changed {
         app.on_query_changed();
     }
-    if add_page {
-        actions.push(Action::NewCategory);
-    }
     search_response
 }
 
 fn page_menu(ui: &mut Ui<'_>, app: &Launcher, actions: &mut Vec<Action>, index: usize, name: &str) {
-    if ui.menu_item("重命名…").clicked() {
+    if ui.menu_item(t("重命名…", "Rename…")).clicked() {
         actions.push(Action::RenameCategory {
             index,
             name: name.to_string(),
         });
     }
-    if ui.menu_item("复制页面").clicked() {
+    if ui.menu_item(t("复制页面", "Duplicate page")).clicked() {
         actions.push(Action::DuplicateCategory { index });
     }
     ui.menu_separator();
     let removable = app.store.categories.len() > 1;
-    if ui.menu_item("删除页面").disabled(!removable).clicked() {
+    if ui
+        .menu_item(t("删除页面", "Delete page"))
+        .disabled(!removable)
+        .clicked()
+    {
         actions.push(Action::RequestDeleteCategory {
             index,
             name: name.to_string(),
@@ -4158,8 +4879,14 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Acti
         .map(|category| category.name.clone())
         .collect();
     let active = app.section.min(names.len().saturating_sub(1));
+    let now = ui.elapsed();
     let mut pick = None;
     let mut add_page = false;
+    let mut hovered_tab = None;
+    let mut drag_over_tab = None;
+    let mut tab_take_rect: Option<Rect> = None;
+    let mut page_drop_mark: Option<(Rect, bool)> = None;
+    let mut tab_rects = Vec::with_capacity(names.len());
     ui.container(
         Style::row()
             .w_fill()
@@ -4178,18 +4905,32 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Acti
                 button
             };
             let response = button.response();
+            tab_rects.push(response.rect());
+            if response.hovered() {
+                if app.hover_ignored_tab.is_some_and(|ignored| ignored != i) {
+                    app.hover_ignored_tab = None;
+                }
+                if app.hover_ignored_tab != Some(i) {
+                    hovered_tab = Some(i);
+                }
+            }
             if response.clicked() {
                 pick = Some(i);
             }
             ui.drag_source(&response, move || PageDrag { index: i });
             let copy = ui.input().command;
-            let dropped = {
+            let (dropped, page_hovered, page_after) = {
                 let mut target = ui.drop_target::<PageDrag>(&response);
                 let relative = target.pointer_relative();
-                target
+                let hovered = target.hovered();
+                let dropped = target
                     .drop()
-                    .map(|from| (from, relative.is_some_and(|(rx, _)| rx >= 0.5)))
+                    .map(|from| (from, relative.is_some_and(|(rx, _)| rx >= 0.5)));
+                (dropped, hovered, relative.is_some_and(|(rx, _)| rx >= 0.5))
             };
+            if page_hovered {
+                page_drop_mark = Some((response.rect(), page_after));
+            }
             if let Some((from, after)) = dropped {
                 actions.push(Action::MovePage {
                     from: from.index,
@@ -4198,16 +4939,125 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Acti
                     copy,
                 });
             }
-            ui.context_menu(&response).children(|ui| {
-                page_menu(ui, app, actions, i, name);
-            });
+            // 拖条目到页签：有高亮边框、停顿切页；松手移到该页，Ctrl 复制。
+            let (cell_hovered, cell_dropped) = {
+                let mut target = ui.drop_target::<DragCell>(&response);
+                let hovered = target.hovered();
+                let dropped = target.drop();
+                (hovered, dropped)
+            };
+            if cell_hovered {
+                drag_over_tab = Some(i);
+                tab_take_rect = Some(response.rect());
+            }
+            if let Some(from) = cell_dropped {
+                actions.push(Action::DropCellOnTab {
+                    from,
+                    section: i,
+                    copy,
+                });
+            }
+            if ui
+                .context_menu(&response)
+                .children(|ui| {
+                    page_menu(ui, app, actions, i, name);
+                })
+                .is_some()
+            {
+                app.context_menu_open.set(true);
+            }
         }
         if ui.button("+").small().clicked() {
             add_page = true;
         }
     });
+
+    app.tab_rects = tab_rects;
+    // 普通悬停切页：停留 200ms；拖条目时 300ms，避免路过页签就切页。
+    let dragging_item = ui.drag_payload::<DragCell>().is_some();
+    if dragging_item {
+        app.tab_hover = None;
+        if let Some(i) = drag_over_tab {
+            if i != active {
+                match app.drag_tab_hover {
+                    Some((index, since)) if index == i => {
+                        if now >= since + DRAG_TAB_HOVER_DELAY {
+                            pick = Some(i);
+                            app.drag_tab_hover = None;
+                        } else {
+                            ui.request_repaint_after(since + DRAG_TAB_HOVER_DELAY - now);
+                        }
+                    }
+                    _ => {
+                        app.drag_tab_hover = Some((i, now));
+                        ui.request_repaint_after(DRAG_TAB_HOVER_DELAY);
+                    }
+                }
+            } else {
+                app.drag_tab_hover = None;
+            }
+        } else {
+            app.drag_tab_hover = None;
+        }
+    } else {
+        app.drag_tab_hover = None;
+        if !app.keyboard_nav
+            && !ui.is_dragging()
+            && let Some(i) = hovered_tab
+            && i != active
+        {
+            match app.tab_hover {
+                Some((index, since)) if index == i => {
+                    if now >= since + TAB_HOVER_DELAY {
+                        pick = Some(i);
+                        app.tab_hover = None;
+                    } else {
+                        ui.request_repaint_after(since + TAB_HOVER_DELAY - now);
+                    }
+                }
+                _ => {
+                    app.tab_hover = Some((i, now));
+                    ui.request_repaint_after(TAB_HOVER_DELAY);
+                }
+            }
+        } else {
+            app.tab_hover = None;
+        }
+    }
+
+    if let Some(rect) = tab_take_rect {
+        ui.container(
+            Style::row()
+                .absolute()
+                .left(rect.x)
+                .top(rect.y)
+                .size(rect.w, rect.h)
+                .border(2.0, c.accent)
+                .rounded(7.0),
+        )
+        .children(|_| {});
+    }
+    if let Some((rect, after)) = page_drop_mark {
+        let center = if after {
+            rect.x + rect.w + 3.0
+        } else {
+            rect.x - 3.0
+        };
+        ui.container(
+            Style::row()
+                .absolute()
+                .left(center - 1.25)
+                .top(rect.y + (rect.h - 20.0) / 2.0)
+                .w(2.5)
+                .h(20.0)
+                .rounded(1.25)
+                .bg(c.accent),
+        );
+    }
     if let Some(index) = pick {
         app.section = index;
+        app.tab_hover = None;
+        app.drag_tab_hover = None;
     }
     if add_page {
         actions.push(Action::NewCategory);
@@ -4231,16 +5081,32 @@ fn paged(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Vec<Acti
             .iter()
             .all(|category| category.slots.is_empty());
         let title = if empty_store {
-            "还没有条目"
+            t("还没有条目", "No items yet")
         } else {
-            "这一页是空的"
+            t("这一页是空的", "This page is empty")
         };
         ui.empty(title).icon(IconName::Folder);
         return;
     }
     let old_offset = app.paged_offset;
+    let paged_drag_blank = ui.drag_payload::<DragCell>().is_some()
+        && ui
+            .input()
+            .pointer
+            .is_some_and(|(x, y)| app.hit(x, y).is_none());
     let (_, resp) = ui.scroll().fill().children_with_response(|ui| {
-        grid_cells(ui, c, app, &cells, &grid, 0.0, actions);
+        let (_, section_resp) = ui
+            .container(
+                Style::column()
+                    .w_fill()
+                    .when(paged_drag_blank, |s| s.bg(c.accent.alpha(0.04))),
+            )
+            .children_with_response(|ui| {
+                grid_cells(ui, c, app, &cells, &grid, true, actions);
+            });
+        if let Some(from) = ui.drop_target::<DragCell>(&section_resp).drop() {
+            actions.push(Action::DropCellToSection { from, section });
+        }
     });
     if app.suppress_scroll {
         ui.set_scroll_offset(&resp, old_offset);
@@ -4309,7 +5175,7 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
         if searching && cells.is_empty() {
             continue;
         }
-        let height = SECTION_HEAD_H + grid.height(cells.len());
+        let height = SECTION_HEAD_H + grid.content_height(cells.len());
         frames.push(Frame { top, height });
         frame_sections.push(section);
         view_cells.push(cells);
@@ -4319,6 +5185,26 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
     app.frames = frames.clone();
     app.frame_sections = frame_sections.clone();
     app.view_cells = view_cells.clone();
+    // 拖条目时指针落在哪一节的空白处（不是格子）：整节成为投放区。
+    app.drag_section = if !searching && ui.drag_payload::<DragCell>().is_some() {
+        ui.input().pointer.and_then(|(x, y)| {
+            for (display, frame) in frames.iter().enumerate() {
+                let section_top = TOP_BAR_H + frame.top - app.offset;
+                if y < section_top || y >= section_top + frame.height {
+                    continue;
+                }
+                let grid_top = section_top + SECTION_HEAD_H;
+                let cells = &view_cells[display];
+                if y >= grid_top && app.grid.slot_at(x, y - grid_top, cells.len()).is_some() {
+                    return None;
+                }
+                return frame_sections.get(display).copied();
+            }
+            None
+        })
+    } else {
+        None
+    };
     let empty_store = app
         .store
         .categories
@@ -4332,9 +5218,10 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
         app.scroll_top = false;
         app.page_scroll = 0.0;
         if searching {
-            ui.empty("没有匹配").icon(IconName::Search);
+            ui.empty(t("没有匹配", "No matches")).icon(IconName::Search);
         } else {
-            ui.empty("还没有条目").icon(IconName::Folder);
+            ui.empty(t("还没有条目", "No items yet"))
+                .icon(IconName::Folder);
         }
         return;
     }
@@ -4359,10 +5246,22 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
                     ui.container(Style::column().w_fill().h(frame.height));
                     continue;
                 }
-                ui.container(Style::column().w_fill().h(frame.height).pt(SECTION_HEAD_H))
-                    .children(|ui| {
-                        grid_cells(ui, c, app, &view_cells[index], &grid, 0.0, actions);
+                let section = frame_sections[index];
+                let drop_highlight = app.drag_section == Some(section);
+                let (_, section_resp) = ui
+                    .container(
+                        Style::column()
+                            .w_fill()
+                            .h(frame.height)
+                            .pt(SECTION_HEAD_H)
+                            .when(drop_highlight, |s| s.bg(c.accent.alpha(0.05))),
+                    )
+                    .children_with_response(|ui| {
+                        grid_cells(ui, c, app, &view_cells[index], &grid, false, actions);
                     });
+                if !searching && let Some(from) = ui.drop_target::<DragCell>(&section_resp).drop() {
+                    actions.push(Action::DropCellToSection { from, section });
+                }
             }
         });
     });
@@ -4453,6 +5352,7 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
     }
 
     // 吸顶页签画在滚动区之外，按窗口坐标定位，不跟着内容走。
+    let mut page_drop_mark: Option<(f32, bool)> = None;
     for (display, frame) in frames.iter().enumerate() {
         let screen = TOP_BAR_H + frame.top - app.offset;
         let bottom = screen + frame.height;
@@ -4486,13 +5386,18 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
         }
         ui.drag_source(&response, move || PageDrag { index: section });
         let copy = ui.input().command;
-        let dropped = {
+        let (dropped, page_hovered, page_after) = {
             let mut target = ui.drop_target::<PageDrag>(&response);
             let relative = target.pointer_relative();
-            target
+            let hovered = target.hovered();
+            let dropped = target
                 .drop()
-                .map(|from| (from, relative.is_some_and(|(_, ry)| ry >= 0.5)))
+                .map(|from| (from, relative.is_some_and(|(_, ry)| ry >= 0.5)));
+            (dropped, hovered, relative.is_some_and(|(_, ry)| ry >= 0.5))
         };
+        if page_hovered {
+            page_drop_mark = Some((stick, page_after));
+        }
         if let Some((from, after)) = dropped {
             actions.push(Action::MovePage {
                 from: from.index,
@@ -4501,9 +5406,27 @@ fn scroll_view(app: &mut Launcher, ui: &mut Ui<'_>, c: &Colors, actions: &mut Ve
                 copy,
             });
         }
-        ui.context_menu(&response).children(|ui| {
-            page_menu(ui, app, actions, section, &name);
-        });
+        if ui
+            .context_menu(&response)
+            .children(|ui| {
+                page_menu(ui, app, actions, section, &name);
+            })
+            .is_some()
+        {
+            app.context_menu_open.set(true);
+        }
+    }
+    if let Some((y, after)) = page_drop_mark {
+        let line_y = y + if after { SECTION_HEAD_H } else { 0.0 };
+        ui.container(
+            Style::row()
+                .absolute()
+                .left(0.0)
+                .top(line_y - 1.25)
+                .size((app.win.0 - SCROLLBAR_ROOM).max(0.0), 2.5)
+                .rounded(1.25)
+                .bg(c.accent),
+        );
     }
 }
 
@@ -4522,11 +5445,15 @@ fn grid_cells(
     app: &Launcher,
     cells: &[CellRef],
     grid: &Grid,
-    top: f32,
+    bottom_pad: bool,
     actions: &mut Vec<Action>,
 ) {
     let slots = cells.len();
-    let height = grid.height(slots);
+    let height = if bottom_pad {
+        grid.height(slots)
+    } else {
+        grid.content_height(slots)
+    };
     let searching = app.searching();
     let terms = if searching {
         app.search_terms()
@@ -4536,7 +5463,7 @@ fn grid_cells(
     ui.container(Style::column().w_fill().h(height))
         .children(|ui| {
             for (index, cell) in cells.iter().copied().enumerate() {
-                let rect = grid.cell_rect(index, top);
+                let rect = grid.cell_rect(index, 0.0);
                 let item = app.store.at(cell.section, cell.slot);
                 let info = item.map(|item| {
                     (
@@ -4595,25 +5522,37 @@ fn grid_cells(
 
                 match info {
                     Some((guid, name, shell_path, is_folder, has_icon)) => {
-                        ui.context_menu(&response).children(|ui| {
-                            item_menu(
-                                ui,
-                                actions,
-                                ItemMenu {
-                                    cell,
-                                    guid: &guid,
-                                    name: &name,
-                                    shell_path,
-                                    is_folder,
-                                    has_icon,
-                                },
-                            );
-                        });
+                        if ui
+                            .context_menu(&response)
+                            .children(|ui| {
+                                item_menu(
+                                    ui,
+                                    actions,
+                                    ItemMenu {
+                                        cell,
+                                        guid: &guid,
+                                        name: &name,
+                                        shell_path,
+                                        is_folder,
+                                        has_icon,
+                                    },
+                                );
+                            })
+                            .is_some()
+                        {
+                            app.context_menu_open.set(true);
+                        }
                     }
                     None => {
-                        ui.context_menu(&response).children(|ui| {
-                            blank_menu(ui, actions, cell);
-                        });
+                        if ui
+                            .context_menu(&response)
+                            .children(|ui| {
+                                blank_menu(ui, actions, cell);
+                            })
+                            .is_some()
+                        {
+                            app.context_menu_open.set(true);
+                        }
                     }
                 }
             }
@@ -4638,29 +5577,33 @@ fn item_menu(ui: &mut Ui<'_>, actions: &mut Vec<Action>, item: ItemMenu<'_>) {
         is_folder,
         has_icon,
     } = item;
-    if ui.menu_item("启动").clicked() {
+    if ui.menu_item(t("启动", "Launch")).clicked() {
         actions.push(Action::Launch(cell));
     }
-    if is_folder && ui.menu_item("打开文件夹面板").clicked() {
+    if is_folder
+        && ui
+            .menu_item(t("打开文件夹面板", "Open folder panel"))
+            .clicked()
+    {
         actions.push(Action::OpenFolderPanel {
             guid: guid.to_string(),
         });
     }
-    if ui.menu_item("编辑…").clicked() {
+    if ui.menu_item(t("编辑…", "Edit…")).clicked() {
         actions.push(Action::OpenEdit {
             guid: guid.to_string(),
         });
     }
-    if ui.menu_item("重命名…").clicked() {
+    if ui.menu_item(t("重命名…", "Rename…")).clicked() {
         actions.push(Action::RenameItem {
             guid: guid.to_string(),
             name: name.to_string(),
         });
     }
-    if ui.menu_item("复制").clicked() {
+    if ui.menu_item(t("创建副本", "Create copy")).clicked() {
         actions.push(Action::DuplicateItem { cell });
     }
-    if ui.menu_item("插入空白格").clicked() {
+    if ui.menu_item(t("插入空白格", "Insert empty slot")).clicked() {
         actions.push(Action::InsertBlank { cell });
     }
     ui.menu_separator();
@@ -4668,33 +5611,31 @@ fn item_menu(ui: &mut Ui<'_>, actions: &mut Vec<Action>, item: ItemMenu<'_>) {
         !path.starts_with("::") && !path.to_ascii_lowercase().starts_with("shell:")
     });
     if ui
-        .menu_item("打开所在文件夹")
+        .menu_item(t("打开所在文件夹", "Open containing folder"))
         .disabled(!can_reveal)
         .clicked()
         && let Some(path) = shell_path.clone()
     {
         actions.push(Action::RevealInFolder { path });
     }
-    if ui.menu_item("更新图标").disabled(!has_icon).clicked() {
-        actions.push(Action::UpdateIcon {
-            guid: guid.to_string(),
-        });
-    }
+    let _ = has_icon;
     let shell_actions = shell_path.is_some();
     if shell_actions {
-        if ui.menu_item("系统右键菜单").clicked()
+        if ui
+            .menu_item(t("系统右键菜单", "System context menu"))
+            .clicked()
             && let Some(path) = shell_path.clone()
         {
             actions.push(Action::SystemMenu { path });
         }
-        if ui.menu_item("属性").clicked()
+        if ui.menu_item(t("属性", "Properties")).clicked()
             && let Some(path) = shell_path.clone()
         {
             actions.push(Action::ShowProperties { path });
         }
     }
     ui.menu_separator();
-    if ui.menu_item("删除…").danger().clicked() {
+    if ui.menu_item(t("删除…", "Delete…")).danger().clicked() {
         actions.push(Action::RequestDeleteItem {
             guid: guid.to_string(),
             name: name.to_string(),
@@ -4703,28 +5644,30 @@ fn item_menu(ui: &mut Ui<'_>, actions: &mut Vec<Action>, item: ItemMenu<'_>) {
 }
 
 fn blank_menu(ui: &mut Ui<'_>, actions: &mut Vec<Action>, cell: CellRef) {
-    if ui.menu_item("在此添加…").clicked() {
+    if ui.menu_item(t("在此添加…", "Add here…")).clicked() {
         actions.push(Action::OpenCreate {
             section: cell.section,
             slot: Some(cell.slot),
         });
     }
-    ui.submenu("添加系统位置").children(|ui| {
-        for (name, path) in SHELL_LOCATIONS {
-            if ui.menu_item(name).clicked() {
-                actions.push(Action::AddLocation {
-                    section: cell.section,
-                    slot: Some(cell.slot),
-                    name,
-                    path,
-                });
+    ui.submenu(t("添加系统位置", "Add system place"))
+        .children(|ui| {
+            for (name_zh, name_en, path) in SHELL_LOCATIONS {
+                let name = t(name_zh, name_en);
+                if ui.menu_item(name).clicked() {
+                    actions.push(Action::AddLocation {
+                        section: cell.section,
+                        slot: Some(cell.slot),
+                        name,
+                        path,
+                    });
+                }
             }
-        }
-    });
-    if ui.menu_item("插入空白格").clicked() {
+        });
+    if ui.menu_item(t("插入空白格", "Insert empty slot")).clicked() {
         actions.push(Action::InsertBlank { cell });
     }
-    if ui.menu_item("删除空白格").clicked() {
+    if ui.menu_item(t("删除空白格", "Remove empty slot")).clicked() {
         actions.push(Action::DeleteBlank { cell });
     }
 }
@@ -4760,9 +5703,10 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> Response {
         highlight,
         missing,
     } = cell;
-    let drop_target = file_over || drag_mark.is_some();
-    let background = if drop_target {
+    let background = if file_over {
         c.selection_strong()
+    } else if drag_mark.is_some() {
+        c.accent.alpha(if c.dark { 0.10 } else { 0.06 })
     } else if selected {
         c.selection()
     } else if hovered {
@@ -4775,29 +5719,35 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> Response {
         .left(rect.x)
         .top(rect.y)
         .size(rect.w, rect.h)
-        .items_center()
-        .justify_center()
         .bg(background)
         .rounded(8.0);
     if missing {
         style = style.opacity(0.45);
     }
-    if drop_target {
-        style = style.border(2.0, c.accent);
-    } else if selected {
+    if file_over || selected {
         style = style.border(1.5, c.accent);
     }
+    let line_h = (m.font * 1.35).ceil();
+    let title_h = line_h * 2.0;
+    // 参考 MyGo Launcher 的 titleTop：图标按单行标题视觉居中，同时给两行标题留出底部空间。
+    let centered = (rect.h - m.icon - CELL_GAP - title_h / 2.0) / 2.0;
+    let icon_top = centered.min(rect.h - m.icon - CELL_GAP - title_h).max(0.0);
+    let icon_x = ((rect.w - m.icon) / 2.0).max(0.0);
+    let label_w = (rect.w - 12.0).max(0.0);
+    let label_x = ((rect.w - label_w) / 2.0).max(0.0);
     ui.container(style).children(|ui| {
         if let Some(after) = drag_mark {
-            let x = if after { rect.w - 3.0 } else { 1.0 };
+            // 统一插入指示：一条圆头竖线落在两格/两页签的边界中间。
+            let x = if after { rect.w - 1.25 } else { -1.25 };
             ui.container(
                 Style::column()
                     .absolute()
                     .left(x)
-                    .top(6.0)
-                    .w(2.0)
-                    .h(rect.h - 12.0)
-                    .bg(c.accent),
+                    .top(10.0)
+                    .w(2.5)
+                    .h((rect.h - 20.0).max(12.0))
+                    .bg(c.accent)
+                    .rounded(1.25),
             );
         }
         let Some(item) = item else {
@@ -4805,38 +5755,63 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> Response {
         };
         ui.container(
             Style::column()
+                .absolute()
+                .left(icon_x)
+                .top(icon_top)
                 .size(m.icon, m.icon)
                 .items_center()
                 .justify_center(),
         )
-        .children(|ui| match icon {
-            Some(bitmap) => {
-                ui.image(bitmap).size(m.icon, m.icon);
+        .children(|ui| {
+            match icon {
+                Some(bitmap) => {
+                    ui.image(bitmap).size(m.icon, m.icon);
+                }
+                None => {
+                    ui.container(
+                        Style::column()
+                            .size(m.icon, m.icon)
+                            .items_center()
+                            .justify_center()
+                            .bg(placeholder_color(&item.name))
+                            .rounded(m.icon * 0.24),
+                    )
+                    .children(|ui| {
+                        let initial = item.name.chars().next().unwrap_or('?');
+                        ui.text(format_args!("{initial}"))
+                            .text_size(m.icon * 0.42)
+                            .text_color(Color::hex(0xffffff));
+                    });
+                }
             }
-            None => {
+            if item.run_as_admin {
+                // 管理员条目在图标左下角叠一个小盾牌。
                 ui.container(
                     Style::column()
-                        .size(m.icon, m.icon)
-                        .items_center()
-                        .justify_center()
-                        .bg(placeholder_color(&item.name))
-                        .rounded(m.icon * 0.24),
+                        .absolute()
+                        .left(-3.0)
+                        .top((m.icon - 13.0).max(0.0))
+                        .size(16.0, 16.0),
                 )
                 .children(|ui| {
-                    let initial = item.name.chars().next().unwrap_or('?');
-                    ui.text(format_args!("{initial}"))
-                        .text_size(m.icon * 0.42)
-                        .text_color(Color::hex(0xffffff));
+                    ui.canvas(16.0, 16.0).paint(|p| {
+                        p.rounded(Rect::new(0.5, 0.5, 15.0, 15.0), 7.5, Color::hex(0x1f2937));
+                        p.icon(
+                            IconName::Shield,
+                            Rect::new(3.0, 2.5, 10.0, 11.0),
+                            Color::hex(0xffffff),
+                        );
+                    });
                 });
             }
         });
-        let label_w = rect.w - 12.0;
-        let title_h = (m.font * 3.0).ceil();
         ui.container(
             Style::column()
+                .absolute()
+                .left(label_x)
+                .top(icon_top + m.icon + CELL_GAP)
                 .w(label_w)
                 .h(title_h)
-                .mt(CELL_GAP)
                 .items_center()
                 .justify_center(),
         )
@@ -4844,6 +5819,7 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> Response {
             None => {
                 ui.text(item.name.as_str())
                     .text_size(m.font)
+                    .line_height(line_h)
                     .line_clamp(2)
                     .text_align(Align::Center)
                     .text_color(c.fg)
@@ -4867,6 +5843,7 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> Response {
                     }
                 })
                 .text_size(m.font)
+                .line_height(line_h)
                 .line_clamp(2)
                 .text_align(Align::Center)
                 .text_color(c.fg)
@@ -4874,10 +5851,13 @@ fn cell_view(ui: &mut Ui<'_>, c: &Colors, cell: CellDraw<'_>) -> Response {
             }
         });
     });
-    let label = item.map_or_else(|| String::from("空白格"), |item| item.name.clone());
+    let label = item.map_or_else(
+        || t("空白格", "Empty slot").to_string(),
+        |item| item.name.clone(),
+    );
     let description = item.map(|item| {
         if item.path.is_empty() {
-            String::from("留空条目")
+            t("留空条目", "Item without a path").to_string()
         } else {
             item.path.clone()
         }
@@ -4999,7 +5979,17 @@ fn header(ui: &mut Ui<'_>, c: &Colors, view: HeaderView<'_>) -> Response {
         .justify_between()
         .bg(c.bg);
     if stuck {
-        style = style.shadow(8.0, 1.0, Color::hex(0x000000).alpha(0.08));
+        // 盖住顶部可能因像素取整露出的 1px 内容缝；只在底部留一条细分隔线。
+        style = style.border(0.0, c.border);
+        ui.container(
+            Style::row()
+                .absolute()
+                .left(0.0)
+                .w(width)
+                .top(y - 1.0)
+                .h(1.0)
+                .bg(c.bg),
+        );
     }
     ui.container(style).children(|ui| {
         ui.row().gap(8.0).items_center().children(|ui| {
@@ -5037,7 +6027,10 @@ fn header(ui: &mut Ui<'_>, c: &Colors, view: HeaderView<'_>) -> Response {
             ui.canvas(width, SECTION_HEAD_H)
                 .focusable()
                 .aria_role(Role::Button)
-                .aria_label(format!("页面 {title}，{count} 项"))
+                .aria_label(tf(
+                    format!("页面 {title}，{count} 项"),
+                    format!("Page {title}, {count} items"),
+                ))
                 .paint(|_| {}),
         );
     });
@@ -5066,18 +6059,33 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
                     app.change_shortcut(text);
                 }
             } else {
-                app.status = String::from("快捷键需要 Ctrl/Alt 或功能键");
+                app.status = t(
+                    "快捷键需要 Ctrl/Alt 或功能键",
+                    "Shortcut needs Ctrl/Alt or a function key",
+                )
+                .to_string();
             }
             ui.request_repaint();
         }
         return;
     }
-    // 对话框里的按键归输入框与按钮管，别同时触发上层捷径。
+    // 设置打开时 Esc 只关设置，不隐藏/最小化窗口。
+    if ui.is_dialog_open(DIALOG_SETTINGS) {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog(DIALOG_SETTINGS);
+            ui.clear_focus();
+            ui.request_repaint();
+        }
+        return;
+    }
+    // 对话框、弹出菜单打开时，按键归弹层，不再操作背后的图标。
     if ui.is_dialog_open(DIALOG_EDIT)
         || ui.is_dialog_open(DIALOG_RENAME)
         || ui.is_dialog_open(DIALOG_CONFIRM)
-        || ui.is_dialog_open(DIALOG_SETTINGS)
         || ui.is_dialog_open(DIALOG_TITLE)
+        || ui.is_dialog_open(DIALOG_FOLDER)
+        || app.fab_popover_open
+        || app.context_menu_open.get()
     {
         return;
     }
@@ -5106,23 +6114,31 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
         return;
     }
     if !search_focus {
+        let mut navigated = false;
         for n in 1..=9u8 {
             let key = Shortcut::parse(&n.to_string()).expect("digit");
             if ui.shortcut_pressed(key) {
                 app.goto_keyboard((n - 1) as usize);
+                navigated = true;
             }
         }
         if ui.key_pressed(Key::Home) {
             app.goto_keyboard(0);
+            navigated = true;
         }
         if ui.key_pressed(Key::End) {
             let last = app.store.categories.len().saturating_sub(1);
             app.goto_keyboard(last);
+            navigated = true;
         }
         for (index, ch) in ITEM_KEYS.iter().enumerate() {
             if ui.shortcut_pressed(Shortcut::new(*ch)) {
                 app.select_slot(index);
+                navigated = true;
             }
+        }
+        if navigated {
+            ui.clear_focus();
         }
     }
     // Tab / Shift+Tab 切换页面（搜索时在命中的节之间切换），并吃掉键，避免 CPUI 挪焦点。
@@ -5141,9 +6157,13 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
         let keys = ui.input().keys.clone();
         if keys.contains(&Key::Down) {
             app.move_sel(0, 1);
+            ui.clear_focus();
+            return;
         }
         if keys.contains(&Key::Up) {
             app.move_sel(0, -1);
+            ui.clear_focus();
+            return;
         }
         if keys.contains(&Key::Enter) {
             app.launch();
@@ -5151,17 +6171,25 @@ fn keys(app: &mut Launcher, ui: &mut Ui<'_>, search: Option<&Response>) {
         return;
     }
     if !search_focus {
+        let mut arrows = false;
         if ui.key_pressed(Key::Left) {
             app.move_sel(-1, 0);
+            arrows = true;
         }
         if ui.key_pressed(Key::Right) {
             app.move_sel(1, 0);
+            arrows = true;
         }
         if ui.key_pressed(Key::Up) {
             app.move_sel(0, -1);
+            arrows = true;
         }
         if ui.key_pressed(Key::Down) {
             app.move_sel(0, 1);
+            arrows = true;
+        }
+        if arrows {
+            ui.clear_focus();
         }
         if ui.key_pressed(Key::Enter) {
             app.launch();
@@ -5230,22 +6258,35 @@ fn valid_global_shortcut(shortcut: Shortcut) -> bool {
 /// 设置「关于」里更新状态的一行说明。
 fn update_status_text(state: &UpdateState) -> String {
     match state {
-        UpdateState::Idle => format!("尚未检查（当前 v{}）", updater::VERSION),
-        UpdateState::Checking => String::from("正在检查更新…"),
-        UpdateState::Latest => String::from("已是最新版本"),
-        UpdateState::Found(info) => format!("发现新版本 v{}", info.version),
-        UpdateState::Downloading { version } => format!("正在下载 v{version}…"),
-        UpdateState::Ready(downloaded) => {
-            format!("v{} 已下载，重启后生效", downloaded.version)
-        }
-        UpdateState::Failed(reason) => format!("检查失败：{reason}"),
+        UpdateState::Idle => tf(
+            format!("尚未检查（当前 v{}）", updater::VERSION),
+            format!("Not checked yet (current v{})", updater::VERSION),
+        ),
+        UpdateState::Checking => t("正在检查更新…", "Checking for updates…").to_string(),
+        UpdateState::Latest => t("已是最新版本", "Up to date").to_string(),
+        UpdateState::Found(info) => tf(
+            format!("发现新版本 v{}", info.version),
+            format!("New version v{} available", info.version),
+        ),
+        UpdateState::Downloading { version } => tf(
+            format!("正在下载 v{version}…"),
+            format!("Downloading v{version}…"),
+        ),
+        UpdateState::Ready(downloaded) => tf(
+            format!("v{} 已下载，重启后生效", downloaded.version),
+            format!("v{} downloaded; restart to apply", downloaded.version),
+        ),
+        UpdateState::Failed(reason) => tf(
+            format!("检查失败：{reason}"),
+            format!("Check failed: {reason}"),
+        ),
     }
 }
 
 /// 偏好里存的快捷键文本显示成 `Ctrl+Shift+Space` 这样的标签。
 fn shortcut_label_text(stored: &str) -> String {
     if stored.trim().is_empty() {
-        return String::from("未设置");
+        return t("未设置", "Not set").to_string();
     }
     match desktop::parse_shortcut(stored) {
         Some(shortcut) => shortcut.to_string(),
@@ -5671,24 +6712,31 @@ mod tests {
     }
 
     #[test]
-    fn top_bar_adds_a_page_and_the_tab_menu_renames_and_removes_it() {
+    fn fab_adds_a_page_in_scroll_mode_and_tab_menu_renames_and_removes_it() {
         let base = temp_base("pages");
         let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
         h.frame();
+        // 卷轴模式没有顶栏新建按钮，改成 FAB 菜单。
+        assert!(h.find(Role::Button, "新建页面").is_none());
+        h.click(Role::Button, "添加");
         h.click(Role::Button, "新建页面");
         assert_eq!(h.app.store.categories.len(), 2);
         assert_eq!(h.app.section, 1);
         assert_eq!(h.app.store.categories[1].name, "新页面");
         h.shortcut(Shortcut::parse("mod-l").expect("mod-l"));
+        h.frame();
         h.secondary_click(Role::Button, "新页面");
         h.click(Role::MenuItem, "重命名…");
-        h.click(Role::TextInput, "名称");
+        // 页面改名弹窗极简：没有「名称」标签，用读屏名页面名称找到输入框。
+        assert!(h.find(Role::Label, "名称").is_none());
+        h.click(Role::TextInput, "页面名称");
         h.shortcut(Shortcut::command('a'));
         h.type_text("Work");
         h.click(Role::Button, "保存");
         assert_eq!(h.app.store.categories[1].name, "Work");
 
-        h.click(Role::Button, "新建页面");
+        // 分页页签行的 + 还能新建页面。
+        h.click(Role::Button, "+");
         assert_eq!(h.app.store.categories[2].name, "新页面", "新页面不带序号");
 
         h.secondary_click(Role::Button, "Work");
@@ -5874,6 +6922,37 @@ mod tests {
     }
 
     #[test]
+    fn search_matches_name_and_path_but_not_arguments() {
+        let base = temp_base("search-default");
+        let mut store = Store::empty(&base);
+        store.categories.clear();
+        let id = store::new_guid();
+        store.apps.insert(
+            id.clone(),
+            AppItem {
+                guid: id.clone(),
+                name: String::from("Alpha"),
+                path: String::from("C:\\Tools\\Notes.txt"),
+                args: String::from("--secret-flag"),
+                ..AppItem::default()
+            },
+        );
+        store.categories.push(Category {
+            guid: store::new_guid(),
+            name: String::from("第一页"),
+            slots: vec![Some(id)],
+        });
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        open_search(&mut h);
+        h.type_text("notes");
+        assert_eq!(h.app.frames.len(), 1, "默认匹配路径");
+        h.shortcut(Shortcut::command('a'));
+        h.type_text("secret-flag");
+        assert!(h.app.frames.is_empty(), "参数不参与默认搜索");
+    }
+
+    #[test]
     fn search_arrow_keys_walk_results_and_enter_launches() {
         let mut h = Harness::with(
             Setup::new().size(920, 640),
@@ -5934,7 +7013,7 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_offers_shell_actions_and_updates_icon() {
+    fn context_menu_offers_shell_actions_and_edit_refreshes_icon() {
         let base = temp_base("shell-menu");
         let first = make_file(&base, "a");
         let mut store = Store::open(&base).store;
@@ -5943,10 +7022,16 @@ mod tests {
         h.frame();
         h.secondary_click_at(cell_center(&h, 0, 0));
         assert!(h.find(Role::MenuItem, "打开所在文件夹").is_some());
-        assert!(h.find(Role::MenuItem, "更新图标").is_some());
+        assert!(
+            h.find(Role::MenuItem, "更新图标").is_none(),
+            "更新图标移到编辑对话框"
+        );
+        assert!(h.find(Role::MenuItem, "创建副本").is_some());
         assert!(h.find(Role::MenuItem, "系统右键菜单").is_some());
         assert!(h.find(Role::MenuItem, "属性").is_some());
-        h.click(Role::MenuItem, "更新图标");
+        h.click(Role::MenuItem, "编辑…");
+        assert!(h.find(Role::Button, "更新图标").is_some());
+        h.click(Role::Button, "更新图标");
         assert!(h.app.status.contains("已更新图标"), "{}", h.app.status);
     }
 
@@ -6098,58 +7183,6 @@ mod tests {
         let item = h.app.store.at(0, 0).expect("条目还在").clone();
         assert_eq!(item.path, file.to_string_lossy());
         assert!(h.app.store.settings.absolute_paths);
-    }
-
-    #[test]
-    fn settings_search_scope_switches_change_matching() {
-        let base = temp_base("search-scope");
-        let mut store = Store::empty(&base);
-        store.categories.clear();
-        let mut slots = Vec::new();
-        let id = store::new_guid();
-        store.apps.insert(
-            id.clone(),
-            AppItem {
-                guid: id.clone(),
-                name: String::from("Alpha"),
-                path: String::from("C:\\Tools\\Notes.txt"),
-                args: String::from("--secret-flag"),
-                ..AppItem::default()
-            },
-        );
-        slots.push(Some(id));
-        store.categories.push(Category {
-            guid: store::new_guid(),
-            name: String::from("第一页"),
-            slots,
-        });
-        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
-        h.app.persist = true;
-        h.frame();
-        // 默认匹配路径，不匹配参数。
-        open_search(&mut h);
-        h.type_text("notes");
-        assert_eq!(h.app.view_cells[0].len(), 1);
-        h.click(Role::Button, "设置");
-        h.click(Role::Link, "行为");
-        // 「搜索」分组在行为页底部，先把设置内容滚下来。
-        h.scroll_at((760.0, 400.0), 0.0, 300.0);
-        h.frame();
-        h.click(Role::Switch, "搜索路径");
-        assert!(!h.app.prefs.search.path);
-        assert!(!Prefs::load(&base).search.path, "搜索范围进偏好");
-        h.click(Role::Switch, "搜索参数");
-        assert!(h.app.prefs.search.args);
-        h.click(Role::Button, "关闭");
-        h.frame();
-        open_search(&mut h);
-        h.shortcut(Shortcut::command('a'));
-        h.type_text("notes");
-        assert!(h.app.frames.is_empty(), "路径关闭后不再匹配路径");
-        h.shortcut(Shortcut::command('a'));
-        h.type_text("secret-flag");
-        assert_eq!(h.app.frames.len(), 1, "参数开关打开后匹配参数");
-        assert_eq!(h.app.view_cells[0].len(), 1);
     }
 
     #[test]
@@ -6456,23 +7489,33 @@ mod tests {
     }
 
     #[test]
-    fn wheel_switches_sections_unless_shifted_or_disabled() {
+    fn wheel_switches_sections_in_paged_layout_only() {
         let mut h = harness();
         h.frame();
+        // 卷轴布局：滚轮是自然滚动，不切页。
         h.scroll_at((400.0, 400.0), 0.0, 120.0);
         h.frame();
-        assert_eq!(h.app.section, 1, "默认滚轮切到下一节");
+        assert_eq!(h.app.section, 0, "卷轴布局滚轮不切页");
+        assert!(h.app.offset > 0.0, "卷轴布局滚轮自然滚动");
 
-        let before = h.app.offset;
+        h.app.offset = 0.0;
+        h.shortcut(Shortcut::parse("mod-l").expect("mod-l"));
+        h.frame();
+        assert_eq!(h.app.mode, ViewMode::Paged);
+        h.scroll_at((400.0, 400.0), 0.0, 120.0);
+        h.frame();
+        assert_eq!(h.app.section, 1, "分页布局滚轮切到下一节");
+
+        let before = h.app.paged_offset;
         h.hold_shift(true);
         h.scroll_at((400.0, 400.0), 0.0, 120.0);
         h.hold_shift(false);
         h.frame();
         assert_eq!(h.app.section, 1, "Shift+滚轮不切页");
-        assert!(h.app.offset >= before, "Shift+滚轮滚动网格");
+        assert!(h.app.paged_offset >= before, "Shift+滚轮滚动网格");
 
         h.app.prefs.wheel_pages = false;
-        h.app.offset = 0.0;
+        h.app.paged_offset = 0.0;
         h.frame();
         let before = h.app.section;
         h.scroll_at((400.0, 400.0), 0.0, 120.0);
@@ -6731,8 +7774,111 @@ mod tests {
         assert!(h.app.hide_requested, "开托盘时 Esc 藏到托盘");
         h.app.hide_requested = false;
         h.app.store.settings.background_on_close = false;
-        h.key(Key::Escape);
-        assert!(h.app.minimize_requested, "关掉托盘后 Esc 最小化");
+        let output = h.key(Key::Escape);
+        assert!(output.minimize_window, "关掉托盘后 Esc 最小化，且同帧生效");
+    }
+
+    #[test]
+    fn escape_closes_settings_instead_of_hiding_window() {
+        let base = temp_base("settings-esc");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
+        h.frame();
+        h.click(Role::Button, "设置");
+        h.frame();
+        assert!(h.find(Role::Link, "行为").is_some());
+        let output = h.key(Key::Escape);
+        h.frame();
+        assert!(!output.minimize_window, "Esc 只关设置");
+        assert!(!h.app.hide_requested, "Esc 不隐藏窗口");
+        assert!(h.find(Role::Link, "行为").is_none(), "设置已关闭");
+    }
+
+    #[test]
+    fn settings_data_actions_show_toast() {
+        let base = temp_base("data-toast");
+        let mut store = Store::open(&base).store;
+        store.save().expect("写数据文件");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, true));
+        h.frame();
+        h.click(Role::Button, "设置");
+        h.click(Role::Link, "数据");
+        h.click(Role::Button, "刷新");
+        h.frame();
+        assert!(h.app.status.contains("已刷新"), "{}", h.app.status);
+        assert!(
+            h.find(Role::Status, "已刷新数据").is_some(),
+            "成功 toast 在设置顶层显示"
+        );
+        std::fs::remove_file(Store::open(&base).store.path).expect("删数据文件");
+        h.click(Role::Button, "刷新");
+        h.frame();
+        assert!(
+            h.find(Role::Status, "数据文件不存在").is_some(),
+            "失败也有 toast"
+        );
+    }
+
+    #[test]
+    fn paged_drag_cell_to_another_page_tab() {
+        let base = temp_base("paged-drag");
+        let a = make_file(&base, "a");
+        let b = make_file(&base, "b");
+        let mut store = Store::empty(&base);
+        store.add_paths_at(0, 0, &[a]);
+        let second = store.add_category("B");
+        store.add_paths_at(second, 0, &[b]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.shortcut(Shortcut::parse("mod-l").expect("mod-l"));
+        h.frame();
+        let from = cell_center(&h, 0, 0);
+        let tab = h.get(Role::Button, "B").center();
+        h.drag_at(from, tab);
+        h.frame();
+        assert_eq!(h.app.store.slots_len(0), 0, "源页不再有这一格");
+        let names: Vec<_> = (0..h.app.store.slots_len(second))
+            .filter_map(|slot| h.app.store.at(second, slot).map(|i| i.name.clone()))
+            .collect();
+        assert_eq!(names, vec![String::from("b"), String::from("a")]);
+    }
+
+    #[test]
+    fn scroll_drop_on_blank_area_appends_to_that_section() {
+        let base = temp_base("scroll-blank-drop");
+        let a = make_file(&base, "a");
+        let b = make_file(&base, "b");
+        let mut store = Store::empty(&base);
+        store.add_paths_at(0, 0, &[a]);
+        let second = store.add_category("B");
+        store.add_paths_at(second, 0, &[b]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        let from = cell_center(&h, 0, 0);
+        let frame = h.app.frames[1];
+        let blank = (600.0, TOP_BAR_H + frame.top + SECTION_HEAD_H + 30.0);
+        assert!(h.app.hit(blank.0, blank.1).is_none(), "落点在空白处");
+        h.drag_at(from, blank);
+        h.frame();
+        assert_eq!(h.app.store.slots_len(0), 0);
+        let names: Vec<_> = (0..h.app.store.slots_len(second))
+            .filter_map(|slot| h.app.store.at(second, slot).map(|i| i.name.clone()))
+            .collect();
+        assert_eq!(names, vec![String::from("b"), String::from("a")]);
+    }
+
+    #[test]
+    fn system_icon_picker_defaults_to_shell32() {
+        let (start, index) = icon_picker_start(Path::new("."), "", 0);
+        assert!(
+            start.to_ascii_lowercase().ends_with("shell32.dll"),
+            "{start}"
+        );
+        assert_eq!(index, 0);
+        let (start, _) =
+            icon_picker_start(Path::new("."), "./rust-launcher-data/custom-icons/a.png", 0);
+        assert!(
+            start.to_ascii_lowercase().ends_with("shell32.dll"),
+            "{start}"
+        );
     }
 
     #[test]
@@ -6744,6 +7890,30 @@ mod tests {
         h.click(Role::Link, "关于");
         assert!(h.find(Role::Button, "检查更新").is_some());
         assert!(h.find(Role::Label, "更新").is_some());
+        assert!(
+            h.find(Role::Button, "github.com/canwdev/rust-launcher")
+                .is_some()
+        );
+        assert!(h.find(Role::Button, "重启").is_some());
+        assert!(h.find(Role::Button, "退出").is_some());
+        assert!(h.find(Role::Label, "MIT").is_none(), "MIT 改成 GitHub 链接");
+        assert!(h.find(Role::Label, "界面").is_none(), "去掉界面与数据介绍");
+    }
+
+    #[test]
+    fn fab_menu_wheel_does_not_switch_paged_sections() {
+        let base = temp_base("fab-wheel");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
+        h.shortcut(Shortcut::parse("mod-l").expect("mod-l"));
+        h.frame();
+        h.click(Role::Button, "添加");
+        h.frame();
+        h.click(Role::Button, "系统常用");
+        h.frame();
+        assert!(h.app.fab_popover_open);
+        h.scroll_at((760.0, 360.0), 0.0, 120.0);
+        h.frame();
+        assert_eq!(h.app.section, 0, "菜单里的滚轮不切页");
     }
 
     #[cfg(windows)]
@@ -6770,6 +7940,186 @@ mod tests {
         app.launch();
         assert!(app.status.contains("已启动"), "{}", app.status);
         assert!(app.hide_after_launch);
+    }
+    #[test]
+    fn search_down_key_unfocuses_input_for_arrow_navigation() {
+        let base = temp_base("search-down-blur");
+        let mut store = Store::empty(&base);
+        store.categories[0].slots = Vec::new();
+        for name in ["Alpha", "Alpaca"] {
+            let guid = store::new_guid();
+            store.apps.insert(
+                guid.clone(),
+                AppItem {
+                    guid: guid.clone(),
+                    name: name.to_string(),
+                    ..AppItem::default()
+                },
+            );
+            store.categories[0].slots.push(Some(guid));
+        }
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        open_search(&mut h);
+        h.type_text("al");
+        h.key(Key::Down);
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 0
+            })
+        );
+        h.key(Key::Right);
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 1
+            }),
+            "按下键选结果后取消输入框聚焦，左右键可以移动选中"
+        );
+    }
+
+    #[test]
+    fn open_menu_or_settings_blocks_grid_hover_and_keys() {
+        let base = temp_base("overlay-blocks-grid");
+        let files = [make_file(&base, "a"), make_file(&base, "b")];
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &files);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.frame();
+        let first = cell_center(&h, 0, 0);
+        let second = cell_center(&h, 0, 1);
+        h.secondary_click_at(first);
+        h.frame();
+        assert!(h.app.context_menu_open.get());
+        h.move_to(second);
+        h.frame();
+        assert!(h.app.hover.is_none(), "菜单打开时格子不响应悬停");
+        let before = h.app.sel;
+        h.key(Key::Right);
+        assert_eq!(h.app.sel, before, "菜单打开时键盘不操作格子");
+
+        // 关掉菜单，再打开设置：同样不响应悬停/键盘。
+        h.key(Key::Escape);
+        h.frame();
+        h.click(Role::Button, "设置");
+        h.frame();
+        h.move_to(first);
+        h.frame();
+        assert!(h.app.hover.is_none(), "设置打开时格子不响应悬停");
+        let before = h.app.sel;
+        h.key(Key::Right);
+        assert_eq!(h.app.sel, before, "设置打开时键盘不操作格子");
+    }
+
+    #[test]
+    fn keyboard_selection_after_settings_does_not_reopen_settings_on_enter() {
+        let mut h = harness();
+        h.frame();
+        h.click(Role::Button, "设置");
+        h.frame();
+        h.key(Key::Escape);
+        h.frame();
+        assert!(h.find(Role::Link, "行为").is_none());
+        h.shortcut(Shortcut::parse("q").expect("q"));
+        assert_eq!(
+            h.app.sel,
+            Some(CellRef {
+                section: 0,
+                slot: 0
+            })
+        );
+        h.key(Key::Enter);
+        h.frame();
+        assert!(
+            h.find(Role::Link, "行为").is_none(),
+            "键盘选中条目后回车启动条目，不应重新打开设置"
+        );
+    }
+
+    #[test]
+    fn enter_confirms_title_and_rename_dialogs() {
+        let base = temp_base("enter-confirm");
+        let file = make_file(&base, "a");
+        let mut store = Store::open(&base).store;
+        store.add_paths_at(0, 0, &[file]);
+        let mut h = Harness::with(
+            Setup::new().size(920, 640),
+            Launcher::with_store(store.clone()),
+        );
+        h.app.persist = true;
+        h.frame();
+        h.click(Role::Button, "设置");
+        h.click(Role::Button, "编辑");
+        h.frame();
+        h.click(Role::TextInput, "标题");
+        h.type_text("Enter Title");
+        h.key(Key::Enter);
+        h.frame();
+        assert_eq!(h.app.prefs.title, "Enter Title");
+        assert!(
+            h.find(Role::TextInput, "标题").is_none(),
+            "回车确认后关闭标题框"
+        );
+        h.key(Key::Escape);
+        h.frame();
+        h.secondary_click_at(cell_center(&h, 0, 0));
+        h.click(Role::MenuItem, "重命名…");
+        h.click(Role::TextInput, "名称");
+        h.shortcut(Shortcut::command('a'));
+        h.type_text("Renamed");
+        h.key(Key::Enter);
+        h.frame();
+        assert_eq!(
+            h.app.store.at(0, 0).map(|i| i.name.as_str()),
+            Some("Renamed")
+        );
+        assert!(h.app.rename.is_none(), "回车确认后关闭改名框");
+    }
+
+    #[test]
+    fn tab_hover_switches_page_and_drag_onto_tab_copies_or_moves() {
+        let base = temp_base("tab-hover-drag");
+        let a = make_file(&base, "a");
+        let b = make_file(&base, "b");
+        let mut store = Store::empty(&base);
+        store.add_paths_at(0, 0, &[a]);
+        let second = store.add_category("B");
+        store.add_paths_at(second, 0, &[b]);
+        let mut h = Harness::with(Setup::new().size(920, 640), Launcher::with_store(store));
+        h.shortcut(Shortcut::parse("mod-l").expect("mod-l"));
+        h.frame();
+        let tab = h.get(Role::Button, "B").center();
+        h.move_to(tab);
+        h.advance(Duration::from_millis(260));
+        assert_eq!(h.app.section, second, "悬停页签 200ms 后切到该页");
+
+        // 回到第一页，按 Ctrl 把条目拖到 B 页签：复制一份到 B 页末尾。
+        h.click(Role::Button, "第一页");
+        h.frame();
+        let from = cell_center(&h, 0, 0);
+        let tab = h.get(Role::Button, "B").center();
+        h.hold_command(true);
+        h.drag_at(from, tab);
+        h.hold_command(false);
+        h.frame();
+        assert_eq!(h.app.store.slots_len(0), 1, "复制时源页保留");
+        let names: Vec<_> = (0..h.app.store.slots_len(second))
+            .filter_map(|slot| h.app.store.at(second, slot).map(|i| i.name.clone()))
+            .collect();
+        assert_eq!(names, vec![String::from("b"), String::from("a 副本")]);
+    }
+
+    #[test]
+    fn settings_appearance_has_language_selector_and_compact_edges() {
+        let base = temp_base("language-selector");
+        let mut h = Harness::with(Setup::new().size(920, 640), launcher_at(&base, false));
+        h.frame();
+        h.click(Role::Button, "设置");
+        assert!(h.find(Role::RadioButton, "English").is_some());
+        assert!(h.find(Role::RadioButton, "中文").is_some());
     }
 }
 

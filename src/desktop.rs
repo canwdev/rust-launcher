@@ -9,6 +9,7 @@ use cpui_desktop::{
     Event as ShortcutEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
 };
 
+use crate::i18n;
 use crate::platform;
 use crate::prefs::{APP_TITLE, Prefs, WindowPosition};
 
@@ -83,10 +84,13 @@ impl DesktopState {
             api.unregister(old);
         }
         if let Some(new) = shortcut
-            && let Err(error) = api.register(new, "显示或隐藏启动器")
+            && let Err(error) =
+                api.register(new, i18n::pick("显示或隐藏启动器", "Show or hide launcher"))
         {
             if let Some(old) = old
-                && api.register(old, "显示或隐藏启动器").is_ok()
+                && api
+                    .register(old, i18n::pick("显示或隐藏启动器", "Show or hide launcher"))
+                    .is_ok()
             {
                 self.registered = Some(old);
             }
@@ -160,9 +164,9 @@ impl DesktopState {
                 tray.set_tooltip(&self.title);
                 tray.set_menu(
                     &TrayMenu::new()
-                        .item(TrayItem::new("open", "打开"))
+                        .item(TrayItem::new("open", i18n::pick("打开", "Open")))
                         .separator()
-                        .item(TrayItem::new("quit", "退出")),
+                        .item(TrayItem::new("quit", i18n::pick("退出", "Exit"))),
                 );
                 self.tray = Some(tray);
             }
@@ -179,6 +183,24 @@ impl DesktopState {
             background_ready: self.can_background(),
         }
     }
+}
+
+/// 单实例按安装目录划分：同一目录只跑一个，不同目录可同时运行（参考 Mygo Launcher）。
+pub fn instance_id() -> String {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .and_then(|dir| std::fs::canonicalize(&dir).ok().or(Some(dir)))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut text = dir.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        text = rest.to_string();
+    }
+    if text.len() > 3 {
+        text = text.trim_end_matches('\\').to_string();
+    }
+    let text = text.to_ascii_lowercase();
+    format!("{}.{}", APP_ID, crate::updater::sha256_hex(text.as_bytes()))
 }
 
 /// 主窗口选项：自绘窗口（无系统标题栏），套用记住的位置/大小/最大化、主题与标题。
@@ -225,7 +247,7 @@ pub fn app_icon_for(prefs: &Prefs, base: &Path) -> Bitmap {
     app_icon()
 }
 
-/// 偏好里保存的相对路径（形如 `./mygo-launcher-data/custom-icons/x.png`）解析成磁盘路径。
+/// 偏好里保存的相对路径（形如 `./rust-launcher-data/custom-icons/x.png`）解析成磁盘路径。
 pub fn resolve_pref_path(base: &Path, stored: &str) -> PathBuf {
     let trimmed = stored.trim();
     let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);

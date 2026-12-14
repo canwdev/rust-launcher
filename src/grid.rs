@@ -91,9 +91,14 @@ impl Grid {
         slots.div_ceil(self.cols)
     }
 
+    /// 网格内容高度（含顶部留白，不含底部留白与节标题）。
+    pub fn content_height(&self, slots: usize) -> f32 {
+        PAD_TOP + self.rows(slots) as f32 * self.m.cell_h
+    }
+
     /// 网格总高（含上下留白），不含任何节标题。
     pub fn height(&self, slots: usize) -> f32 {
-        PAD_TOP + self.rows(slots) as f32 * self.m.cell_h + PAD_BOTTOM
+        self.content_height(slots) + PAD_BOTTOM
     }
 
     /// 第 `slot` 格在一个从 `top` 开始的网格里的矩形。

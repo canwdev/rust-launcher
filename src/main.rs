@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Rust Launcher：Windows 桌面启动器。
 //!
 //! 界面用 CPUI（立即模式、CPU 光栅化）：`ui()` 是状态的函数，每次输入重跑；
@@ -7,6 +8,7 @@ mod app;
 mod claunch;
 mod desktop;
 mod grid;
+mod i18n;
 mod icons;
 mod launch;
 mod platform;
@@ -17,10 +19,13 @@ mod updater;
 use app::Launcher;
 
 fn main() -> Result<(), cpui::Error> {
+    i18n::init();
     let base = store::data_base();
     let prefs = prefs::Prefs::load(&base);
+    i18n::set(prefs.language.resolve());
     // 单实例要最先占住名字：被拒绝的那次启动不该留下窗口或托盘。
-    let instance = match cpui_desktop::SingleInstance::acquire(desktop::APP_ID) {
+    let instance_id = desktop::instance_id();
+    let instance = match cpui_desktop::SingleInstance::acquire(&instance_id) {
         Ok(cpui_desktop::Acquired::Held(instance)) => Some(instance),
         Ok(cpui_desktop::Acquired::Forwarded) => return Ok(()),
         Err(error) => {

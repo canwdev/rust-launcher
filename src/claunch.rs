@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::i18n;
 use crate::store::{self, AppItem, Store};
 
 const CL_URL: u32 = 0x0004;
@@ -31,7 +32,12 @@ pub struct ImportSummary {
 
 /// 读一个 CLaunch.ini，把它能认出的页面追加到 store 里。
 pub fn import_into(store: &mut Store, path: &Path) -> Result<ImportSummary, String> {
-    let data = fs::read(path).map_err(|e| format!("读不出 CLaunch.ini：{e}"))?;
+    let data = fs::read(path).map_err(|e| {
+        i18n::choose(
+            format!("读不出 CLaunch.ini：{e}"),
+            format!("Cannot read CLaunch.ini: {e}"),
+        )
+    })?;
     let text = decode_ini_text(&data);
     let pages = read_c_launch_ini(&text);
     let base = c_launch_base(path);
@@ -295,7 +301,10 @@ fn build_import(
     for (index, page) in pages.iter().enumerate() {
         let mut name = page.name.trim().to_string();
         if name.is_empty() {
-            name = format!("CLaunch 页 {}", index + 1);
+            name = i18n::choose(
+                format!("CLaunch 页 {}", index + 1),
+                format!("CLaunch page {}", index + 1),
+            );
         }
         let mut items = Vec::new();
         for button in &page.buttons {
@@ -332,7 +341,7 @@ fn make_item(button: &Button, base: &Path, store: &Store) -> Option<AppItem> {
         name = store::default_title(&target);
     }
     if name.is_empty() {
-        name = String::from("条目");
+        name = i18n::pick("条目", "Item").to_string();
     }
     let working_dir = if button.directory.trim().is_empty() {
         String::new()

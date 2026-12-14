@@ -1,11 +1,14 @@
 # 数据
 
-启动器的数据文件与 mygo 同构，文件名为 `go-launcher-data.json`，`version = 1`。
+启动器的数据文件与 mygo 同构，文件名为 `launcher-data.json`，`version = 1`。
 规则以 `src/store.rs` 为准，本文记字段、默认值、读写与兼容策略。
 
 ## 位置
 
-数据目录是 `<基准>/mygo-launcher-data/`，数据文件在 `<基准>/mygo-launcher-data/go-launcher-data.json`。
+数据目录是 `<基准>/rust-launcher-data/`，数据文件是 `launcher-data.json`，启动器偏好是 `launcher-state.json`。
+读取时优先新文件；新文件不存在则按需回退读取旧的 `rust-launcher-data/go-launcher-data.json`（旧文件名） 或 `<基准>/mygo-launcher-data/go-launcher-data.json`（旧文件名），
+不会在启动时整目录复制。首次保存时写出新文件，并只把被条目引用的旧目录图标/快捷方式文件按需复制到 `rust-launcher-data/` 后改写引用；
+旧目录保持不动，mygo 与 rust-launcher 可以同时运行。
 相对路径以「基准」为根。基准目录按顺序取：
 
 1. 环境变量 `RUST_LAUNCHER_DATA_HOME`（设了就用它，测试与便携运行用）；
@@ -55,7 +58,7 @@
 | `guid` | string | 条目 id；缺省时用 `apps` 的键补上 |
 | `name` | string | 显示名；缺省时取路径的文件名（去掉 `.exe`） |
 | `path` | string | 目标路径，可写相对路径或 `%VAR%\…`（见「路径」）；`.url` 加入时会解析成网址，Shell 命名空间保留 `::{CLSID}` / `shell:` 形式 |
-| `icon` | string | 用户指定或生成的图标文件（通常为 `./mygo-launcher-data/cached-icons/…png` / `custom-icons/…png`）；空串表示按来源顺序找 |
+| `icon` | string | 用户指定或生成的图标文件（通常为 `./rust-launcher-data/cached-icons/…png` / `custom-icons/…png`）；空串表示按来源顺序找 |
 | `runtime_ms` | number | 累计运行时长（毫秒）；按用户要求不做计时/停止进程，原样保留，不覆盖 mygo 写的值 |
 | `args` | string | 追加参数；原样交给 shell，不展开环境变量 |
 | `working_dir` | string | 工作目录；空表示不指定 |
@@ -86,7 +89,7 @@
 
 ## 读
 
-`Store::open(base)` 读 `<base>/mygo-launcher-data/go-launcher-data.json`：
+`Store::open(base)` 读 `<base>/rust-launcher-data/launcher-data.json`（不存在时回退读旧文件）：
 
 1. 文件不存在 → 默认数据，无提示。
 2. 读不出来（被占用、没权限、同名目录等）→ 改名留底，以默认数据启动，状态栏说明原因。
@@ -115,7 +118,7 @@
 - 先把 `version` 写成当前的 `1`；
 - 序列化为带缩进的 JSON；
 - 必要时先创建数据目录；
-- 先写 `go-launcher-data.json.tmp`，再 `rename` 替换正式文件，中途失败不会留下半个文件；
+- 先写 `launcher-data.json.tmp`，再 `rename` 替换正式文件，中途失败不会留下半个文件；
 - `settings` 五个键全部写出（与 mygo 一致），条目与页面按当前内存状态写回。
 
 M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、移动、删条目/空白格/页面都在内存里改 `Store`，
@@ -151,15 +154,15 @@ M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、�
 
 - 添加 `.url` 时解析 `[InternetShortcut]` 的 `URL=`（支持 UTF-8 / UTF-16LE），`path` 存网址、`link` 存 `.url`。
 - 编辑对话框选自定义图标时，图片 / `.ico` / 程序或库的图标序号（`is_icon_index_target`）会被收成 PNG 放进
-  `mygo-launcher-data/custom-icons/`，`icon` 写 `./mygo-launcher-data/custom-icons/<名字>-<时间>-<序号>.png`；
+  `rust-launcher-data/custom-icons/`，`icon` 写 `./rust-launcher-data/custom-icons/<名字>-<时间>-<序号>.png`；
   与 mygo 同形，两边都能显示。
 - 「更新图标」/「更新全部图标」按 mygo 的同序（`link` 优先于目标）重新抽取，写成 PNG 放进
-  `mygo-launcher-data/cached-icons/`；自定义图标不动。
+  `rust-launcher-data/cached-icons/`；自定义图标不动。
 
 ## 启动器偏好
 
-rust-launcher 自己的偏好另存在同一数据目录的 `rust-launcher-state.json`，不写进 mygo 的
-`go-launcher-data.json`：
+rust-launcher 自己的偏好另存在同一数据目录的 `launcher-state.json`，不写进 mygo 的
+`launcher-data.json`：
 
 ```json
 {
@@ -167,7 +170,7 @@ rust-launcher 自己的偏好另存在同一数据目录的 `rust-launcher-state
   "theme": "system",
   "icon_size": "medium",
   "layout": "scroll",
-  "search": { "path": true, "args": false },
+  "language": "system",
   "accent": "",
   "wheel_pages": true,
   "tray_only": false,
@@ -179,21 +182,20 @@ rust-launcher 自己的偏好另存在同一数据目录的 `rust-launcher-state
 ```
 
 - `window`：`x`/`y` 可为 `null`（没记过位置就居中打开）；宽高限制在 640×420 以上，异常值回到 920×640。
-- `theme`：`system` / `light` / `dark`；`accent` 空或预设 id（`bang-1`…`bang-5`）或自定义 `#rrggbb`。
-- `icon_size`（`small`/`medium`/`large`）、`layout`（`paged`/`scroll`）、`search`（`{ "path": true, "args": false }`）、
-  `wheel_pages`（默认 `true`）、`tray_only`（默认 `false`，需配合数据里的 `background_on_close`）、
+- `theme`：`system` / `light` / `dark`；`accent` 空或预设 id（`bang-1`…`bang-5`）或自定义 `#rrggbb`；旧偏好里的 `search` 字段会被忽略。
+- `icon_size`（`small`/`medium`/`large`）、`layout`（`paged`/`scroll`）、`language`（`system`/`zh`/`en`，默认跟着系统首选语言）、
+  `wheel_pages`（默认 `true`，仅分页布局生效）、`tray_only`（默认 `false`，需配合数据里的 `background_on_close`）、
   `window_position`（`last`/`cursor`/`center`，默认 `last`）。
 - `shortcut` 是 CPUI 快捷键文本（如 `mod-shift-space`），空表示未设置，默认不设置；`title` 为空时用应用名；
-  `app_icon` 是用户选的程序图标（`./mygo-launcher-data/custom-icons/…png`），空表示内置图标。
+  `app_icon` 是用户选的程序图标（`./rust-launcher-data/custom-icons/…png`），空表示内置图标。
 - 读不到、坏了或字段缺失都按默认值走（不写坏文件、不阻断启动）；异常强调色/快捷键收回默认；保存同样先写 `.tmp` 再 `rename`。
-- 在关窗、隐藏到托盘、托盘退出、切换主题/强调色/布局/图标大小/搜索范围/快捷键/标题/窗口位置等时保存；
+- 在关窗、隐藏到托盘、托盘退出、切换主题/强调色/布局/图标大小/快捷键/标题/窗口位置等时保存；
   窗口位置/大小变化后去抖 700 ms 落盘；`--demo` 与测试默认不写盘。
 - 开机自启动不写在这里：它读写当前用户注册表 `Software\Microsoft\Windows\CurrentVersion\Run` 的
   `Rust Launcher` 值（登录时带 `--background`）。
 
-## 与 mygo 共用数据
+## 与 mygo 的关系
 
-不保证两边同时写同一份文件：两个程序同时改会互相覆盖，最后保存的那个赢。
-迁移或共用时先复制一份数据目录，**不要同时打开 mygo 与 rust-launcher**。
-rust-launcher 自己的偏好（窗口位置、主题、强调色、图标大小、布局、搜索范围、快捷键、标题等）另存 `rust-launcher-state.json`，
-不修改 mygo 的文件格式；`icon` 指向的 `cached-icons`/`custom-icons` PNG 和 mygo 同形，能共用。
+rust-launcher 现在读写自己的 `rust-launcher-data/`，首次启动复制旧的 `mygo-launcher-data/` 作为初始数据，
+之后两边各写各的目录，可以同时运行。图标格式与 mygo 同形（`cached-icons`/`custom-icons` 的 PNG）。
+rust-launcher 自己的偏好（窗口位置、主题、强调色、图标大小、布局、快捷键、标题等）另存 `launcher-state.json`。

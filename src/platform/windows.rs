@@ -45,15 +45,17 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DestroyIcon, DestroyMenu, DestroyWindow,
-    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetIconInfo, GetMenuItemCount, GetWindow,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetIconInfo, GetMenuItemCount, GetWindow,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
     ICON_BIG, ICON_SMALL, ICONINFO, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOWNA,
     SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL, WM_SETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    WS_MAXIMIZEBOX, WS_POPUP,
 };
 use windows_sys::core::{BOOL, GUID};
+
+use crate::i18n;
 
 /// 图标里最长的一边；超过这个尺寸的按不认识的图标处理，别为一张怪图分配几百 MB。
 const MAX_ICON_SIDE: i32 = 1024;
@@ -282,7 +284,10 @@ fn activate_packaged_app(aumid: &str) -> Result<(), String> {
         )
     };
     let result = if hr < 0 || raw.is_null() {
-        Err(format!("建不出应用激活管理器（0x{:08x}）", hr as u32))
+        Err(i18n::choose(
+            format!("建不出应用激活管理器（0x{:08x}）", hr as u32),
+            format!("Cannot create app activation manager (0x{:08x})", hr as u32),
+        ))
     } else {
         let manager = ActivationManager(raw.cast());
         let app = wide(aumid);
@@ -291,7 +296,10 @@ fn activate_packaged_app(aumid: &str) -> Result<(), String> {
             (manager.vtbl().activate_application)(manager.0, app.as_ptr(), null(), 0, &mut pid)
         };
         if hr < 0 {
-            Err(format!("启动打包应用失败（0x{:08x}）", hr as u32))
+            Err(i18n::choose(
+                format!("启动打包应用失败（0x{:08x}）", hr as u32),
+                format!("Failed to activate packaged app (0x{:08x})", hr as u32),
+            ))
         } else {
             Ok(())
         }
@@ -304,7 +312,7 @@ fn activate_packaged_app(aumid: &str) -> Result<(), String> {
 pub fn open_containing(path: &str, _owner: isize) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err(String::from("没有路径"));
+        return Err(i18n::pick("没有路径", "No path").to_string());
     }
     let probe = Path::new(trimmed);
     if probe.is_dir() {
@@ -344,9 +352,12 @@ pub fn show_system_menu(path: &str, _owner: isize) -> Result<(), String> {
             let _ = run_system_menu(&path);
             drop(own_com);
         });
-    spawned
-        .map(|_| ())
-        .map_err(|e| format!("起不了菜单线程：{e}"))
+    spawned.map(|_| ()).map_err(|e| {
+        i18n::choose(
+            format!("起不了菜单线程：{e}"),
+            format!("Cannot start menu thread: {e}"),
+        )
+    })
 }
 
 fn run_system_menu(path: &str) -> Result<(), String> {
@@ -371,7 +382,11 @@ fn run_system_menu(path: &str) -> Result<(), String> {
         );
         if hwnd.is_null() {
             destroy_menu(hmenu);
-            return Err(String::from("建不出系统菜单的宿主窗口"));
+            return Err(i18n::pick(
+                "建不出系统菜单的宿主窗口",
+                "Cannot create system menu window",
+            )
+            .to_string());
         }
         SetForegroundWindow(hwnd);
         let mut point = POINT { x: 0, y: 0 };
@@ -402,7 +417,10 @@ fn run_system_menu(path: &str) -> Result<(), String> {
             if hr < 0 {
                 DestroyWindow(hwnd);
                 destroy_menu(hmenu);
-                return Err(format!("系统菜单命令执行失败（0x{:08x}）", hr as u32));
+                return Err(i18n::choose(
+                    format!("系统菜单命令执行失败（0x{:08x}）", hr as u32),
+                    format!("System menu command failed (0x{:08x})", hr as u32),
+                ));
             }
         }
         DestroyWindow(hwnd);
@@ -432,7 +450,10 @@ fn build_shell_menu(
     let mut attrs: u32 = 0;
     let hr = unsafe { SHParseDisplayName(name.as_ptr(), null_mut(), &mut pidl, 0, &mut attrs) };
     if hr < 0 || pidl.is_null() {
-        return Err(format!("找不到这个 shell 对象（0x{:08x}）", hr as u32));
+        return Err(i18n::choose(
+            format!("找不到这个 shell 对象（0x{:08x}）", hr as u32),
+            format!("Cannot find shell object (0x{:08x})", hr as u32),
+        ));
     }
     let _pidl = Pidl(pidl);
     let mut parent: *mut c_void = null_mut();
@@ -446,7 +467,10 @@ fn build_shell_menu(
         )
     };
     if hr < 0 || parent.is_null() {
-        return Err(format!("打不开所在 shell 文件夹（0x{:08x}）", hr as u32));
+        return Err(i18n::choose(
+            format!("打不开所在 shell 文件夹（0x{:08x}）", hr as u32),
+            format!("Cannot open shell folder (0x{:08x})", hr as u32),
+        ));
     }
     let folder = ShellFolder(parent.cast());
     let item = [child as *const c_void];
@@ -463,22 +487,32 @@ fn build_shell_menu(
         )
     };
     if hr < 0 || ctx.is_null() {
-        return Err(format!("取不到系统右键菜单（0x{:08x}）", hr as u32));
+        return Err(i18n::choose(
+            format!("取不到系统右键菜单（0x{:08x}）", hr as u32),
+            format!("Cannot get system context menu (0x{:08x})", hr as u32),
+        ));
     }
     let menu = ContextMenu(ctx.cast());
     let hmenu = unsafe { CreatePopupMenu() };
     if hmenu.is_null() {
-        return Err(String::from("建不出系统菜单"));
+        return Err(i18n::pick("建不出系统菜单", "Cannot create system menu").to_string());
     }
     let hr = unsafe { (menu.vtbl().query_context_menu)(menu.0, hmenu, 0, 1, 0x7FFF, CMF_NORMAL) };
     if hr < 0 {
         destroy_menu(hmenu);
-        return Err(format!("填不出系统右键菜单（0x{:08x}）", hr as u32));
+        return Err(i18n::choose(
+            format!("填不出系统右键菜单（0x{:08x}）", hr as u32),
+            format!("Cannot populate system context menu (0x{:08x})", hr as u32),
+        ));
     }
     let count = unsafe { GetMenuItemCount(hmenu) };
     if count <= 0 {
         destroy_menu(hmenu);
-        return Err(String::from("这个条目没有系统右键菜单"));
+        return Err(i18n::pick(
+            "这个条目没有系统右键菜单",
+            "No system context menu for this item",
+        )
+        .to_string());
     }
     Ok((hmenu, menu))
 }
@@ -604,23 +638,32 @@ fn read_shortcut(path: &str) -> Result<Shortcut, String> {
         )
     };
     if hr < 0 || raw.is_null() {
-        return Err(format!("建不出 ShellLink 对象（0x{:08x}）", hr as u32));
+        return Err(i18n::choose(
+            format!("建不出 ShellLink 对象（0x{:08x}）", hr as u32),
+            format!("Cannot create ShellLink object (0x{:08x})", hr as u32),
+        ));
     }
     let link = ShellLink(raw.cast());
 
     let mut persist: *mut c_void = null_mut();
     let hr = unsafe { (link.vtbl().query_interface)(raw, &IID_IPERSIST_FILE, &mut persist) };
     if hr < 0 || persist.is_null() {
-        return Err(format!(
-            "快捷方式不支持 IPersistFile（0x{:08x}）",
-            hr as u32
+        return Err(i18n::choose(
+            format!("快捷方式不支持 IPersistFile（0x{:08x}）", hr as u32),
+            format!(
+                "Shortcut does not support IPersistFile (0x{:08x})",
+                hr as u32
+            ),
         ));
     }
     let persist = PersistFile(persist.cast());
     let file = wide(path);
     let hr = unsafe { (persist.vtbl().load)(persist.0, file.as_ptr(), STGM_READ) };
     if hr < 0 {
-        return Err(format!("快捷方式读不出来（0x{:08x}）", hr as u32));
+        return Err(i18n::choose(
+            format!("快捷方式读不出来（0x{:08x}）", hr as u32),
+            format!("Cannot read shortcut (0x{:08x})", hr as u32),
+        ));
     }
     // 目标被挪过时让 shell 自己找一遍，不弹窗。
     unsafe { (link.vtbl().resolve)(raw, null_mut::<c_void>() as HWND, SLR_NO_UI) };
@@ -634,7 +677,7 @@ fn read_shortcut(path: &str) -> Result<Shortcut, String> {
         taken(&buf)
     };
     if target.is_empty() {
-        return Err(String::from("快捷方式没有文件目标"));
+        return Err(i18n::pick("快捷方式没有文件目标", "Shortcut has no file target").to_string());
     }
 
     let mut buf = [0u16; LINK_BUF];
@@ -652,11 +695,14 @@ fn read_shortcut(path: &str) -> Result<Shortcut, String> {
 /// `GetLastError` 的说法；启动失败时给用户看的那一句话。
 fn describe(code: u32) -> String {
     match code {
-        2 | 3 => String::from("找不到这个文件"),
-        5 => String::from("拒绝访问"),
-        31 => String::from("没有能打开它的程序"),
-        1223 => String::from("已取消提权"),
-        other => format!("ShellExecuteExW 失败（错误码 {other}）"),
+        2 | 3 => i18n::pick("找不到这个文件", "File not found").to_string(),
+        5 => i18n::pick("拒绝访问", "Access denied").to_string(),
+        31 => i18n::pick("没有能打开它的程序", "No application can open it").to_string(),
+        1223 => i18n::pick("已取消提权", "Elevation cancelled").to_string(),
+        other => i18n::choose(
+            format!("ShellExecuteExW 失败（错误码 {other}）"),
+            format!("ShellExecuteExW failed (error {other})"),
+        ),
     }
 }
 
@@ -938,12 +984,20 @@ pub fn set_open_at_login(enabled: bool) -> Result<(), String> {
         let sub = wide(RUN_KEY);
         let error = RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key);
         if error != 0 {
-            return Err(format!("打开启动项注册表失败（错误码 {error}）"));
+            return Err(i18n::choose(
+                format!("打开启动项注册表失败（错误码 {error}）"),
+                format!("Failed to open startup registry key (error {error})"),
+            ));
         }
         let _key = RegKey(key);
         let name = wide(RUN_VALUE);
         if enabled {
-            let exe = std::env::current_exe().map_err(|e| format!("找不到程序路径：{e}"))?;
+            let exe = std::env::current_exe().map_err(|e| {
+                i18n::choose(
+                    format!("找不到程序路径：{e}"),
+                    format!("Cannot locate executable: {e}"),
+                )
+            })?;
             let command = format!("\"{}\" --background", exe.display());
             let data: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
             let bytes = data.len() * 2;
@@ -956,12 +1010,18 @@ pub fn set_open_at_login(enabled: bool) -> Result<(), String> {
                 bytes as u32,
             );
             if error != 0 {
-                return Err(format!("写启动项失败（错误码 {error}）"));
+                return Err(i18n::choose(
+                    format!("写启动项失败（错误码 {error}）"),
+                    format!("Failed to write startup key (error {error})"),
+                ));
             }
         } else {
             let error = RegDeleteValueW(key, name.as_ptr());
             if error != 0 && error != ERROR_FILE_NOT_FOUND {
-                return Err(format!("删启动项失败（错误码 {error}）"));
+                return Err(i18n::choose(
+                    format!("删启动项失败（错误码 {error}）"),
+                    format!("Failed to delete startup key (error {error})"),
+                ));
             }
         }
     }
@@ -1033,6 +1093,21 @@ fn clamp_axis(pos: f32, size: f32, start: f32, span: f32) -> f32 {
         start
     } else {
         pos.max(start).min(start + span - size)
+    }
+}
+
+/// 去掉自绘窗口的 WS_MAXIMIZEBOX：不影响程序自己最大化，但避免 MyGo Launcher 的
+/// 同目录单实例查找把本窗口误认为它的主窗口。
+pub fn clear_maximize_box(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = hwnd as HWND;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if style & WS_MAXIMIZEBOX as isize != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MAXIMIZEBOX as isize));
+        }
     }
 }
 
@@ -1203,8 +1278,58 @@ fn process_image(pid: u32) -> Option<String> {
     }
 }
 
+/// 默认的图标资源库：系统 shell32.dll，而不是当前程序路径。
+pub fn default_icon_file() -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| String::from("C:\\Windows"));
+    format!("{}\\System32\\shell32.dll", root.trim_end_matches('\\'))
+}
+
+/// 退出前拉起一个短延迟的新进程，用于「重启」按钮。
+pub fn restart_self() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| {
+        i18n::choose(
+            format!("找不到程序路径：{e}"),
+            format!("Cannot locate executable: {e}"),
+        )
+    })?;
+    let exe_text = exe.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Start-Sleep -Milliseconds 500; Start-Process -FilePath '{}'",
+        exe_text
+    );
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+        ])
+        .arg(script)
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            i18n::choose(
+                format!("启动重启进程失败：{e}"),
+                format!("Failed to start restart process: {e}"),
+            )
+        })
+}
+
 /// 系统自带的「更改图标」对话框（PickIconDlg），返回选中的文件与图标序号。
 pub fn pick_icon_dialog(owner: isize, start_path: &str, start_index: i32) -> Option<(String, i32)> {
+    let default_path = default_icon_file();
+    let start_path = if start_path.trim().is_empty() {
+        default_path.as_str()
+    } else {
+        start_path
+    };
     let mut buf = vec![0u16; 1024];
     let start: Vec<u16> = start_path.encode_utf16().collect();
     let len = start.len().min(buf.len() - 1);
@@ -1274,7 +1399,10 @@ fn http_get_once(url: &str, headers: &[(&str, &str)]) -> Result<(u32, String, Ve
     let host_w = wide(&host);
     let connection = WinHttpHandle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
     if connection.0.is_null() {
-        return Err(format!("连不上 {host}"));
+        return Err(i18n::choose(
+            format!("连不上 {host}"),
+            format!("Cannot connect to {host}"),
+        ));
     }
     let verb = wide("GET");
     let object = wide(&path);

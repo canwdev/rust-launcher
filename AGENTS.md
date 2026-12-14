@@ -53,16 +53,16 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 
 ## 布局
 
-- 分页：顶栏 50 + 页签行 40 + 网格；页签是按钮，选中项用 `primary()`。
-- 卷轴：顶栏 50 + 每节「页签 38 + 网格」纵向排列，节间距 10，页签吸顶；顶栏常驻搜索框，输入即按卷轴布局过滤展示。
+- 分页：顶栏 50（左应用图标+标题，右搜索/设置/窗口按钮）+ 页签行 40 + 网格；页签是按钮，选中项用 `primary()`。
+- 卷轴：顶栏 50 + 每节「页签 38 + 网格」纵向排列，节间距 10，页签吸顶；搜索按卷轴布局过滤展示，滚轮自然滚动。
 - 吸顶公式、绘制顺序、当前页回写、"只声明可见节" 见 `docs/UI.md`；数字只在 `grid.rs` 定义一次。
 
 ## 数据
 
-读写与 mygo 同构的 `go-launcher-data.json`（`version` / `apps` / `categories` / `settings`，
+读写与 mygo 同构的 `launcher-data.json`（`version` / `apps` / `categories` / `settings`，
 `slots` 里的 `null` 是空白格），新页面统一叫「新页面」不带序号；规则与兼容策略见 [`docs/DATA.md`](docs/DATA.md)。
-数据目录是 `<基准>/mygo-launcher-data/`，基准取 `RUST_LAUNCHER_DATA_HOME` → exe 目录 → 当前目录。
-启动器偏好（窗口位置/大小/最大化、主题、图标大小、布局、搜索范围）另存同目录的 `rust-launcher-state.json`，
+数据目录是 `<基准>/rust-launcher-data/`（`launcher-data.json`/`launcher-state.json`；旧 `mygo-launcher-data/` 按需回退读取、保存时只复制引用文件），基准取 `RUST_LAUNCHER_DATA_HOME` → exe 目录 → 当前目录。
+启动器偏好（窗口位置/大小/最大化、主题、图标大小、布局）另存同目录的 `launcher-state.json`，
 不写进 mygo 数据文件。
 坏文件先改名成 `.corrupt-<时间戳>` 留底再以默认数据启动；保存先写 `.tmp` 再 `rename`。
 界面上任何"新建/删除"都改内存里的 `store`，由 store 统一落盘（`Launcher::persist`；`--demo` 与测试默认
@@ -72,8 +72,8 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 ## 测试
 
 - 行为测试用 `cpui-test` 的 `Harness`：不开窗口，按角色/文字找控件，也能 `click_at`、`scroll_at`、`key`。
-- 101 个离线用例（另 2 个联网更新用例默认忽略）：56 个界面行为 + 6 张快照 + 2 个 CLaunch 导入 + 5 个图标缓存 + 7 个启动计划 +
-  13 个数据读写 + 3 个偏好 + 3 个更新 + 2 个桌面集成 + 4 个 Windows 平台（真抽 `shell32.dll` / Shell 命名空间图标、
+- 115 个离线用例（另 2 个联网更新用例默认忽略）：界面行为 + 6 张快照 + CLaunch 导入 + 图标缓存 + 启动计划 +
+  数据读写与旧目录迁移 + 偏好 + 更新 + 桌面集成 + Windows 平台（真抽 `shell32.dll` / Shell 命名空间图标、
   建回收站系统菜单、真 `ShellExecuteExW` 启动）。
   **吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。搜索是卷轴视图的过滤层，改 `view_cells` /
   `frame_sections` 也要重跑命中与右键测试。
@@ -101,13 +101,13 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 - **动作与落盘**：菜单/对话框动作先收集进 `Action`，布局后统一改 `store` 再原子保存，不在画格子的
   闭包里改集合。`Launcher::persist` 为假时（`--demo`、测试）绝不写盘；写失败或启动失败走
   `report_error`（状态栏 + toast），不回滚内存。
-- **桌面集成**：单实例必须在创建窗口前 `SingleInstance::acquire`，被转发的启动直接退出。关闭到托盘时
+- **桌面集成**：单实例按安装目录哈希划分（同目录单实例、不同目录可多开，参考 MyGo），必须在创建窗口前 `SingleInstance::acquire`，被转发的启动直接退出；窗口去掉 `WS_MAXIMIZEBOX` 避免 MyGo 窗口查找误认。关闭到托盘时
   `close_requested` 里不能直接隐藏，先设 `hide_requested` 用保存的 `Waker::wake()` 叫醒 `update` 再
   `app.hide_window(Window::MAIN)`；返回 `false` 才能留住窗口。再次显示窗口统一走
   `desktop::window_options(&prefs)`。
-- **偏好与数据分开**：窗口位置/大小/最大化、主题、强调色、图标大小、布局、搜索范围、滚轮切页、托盘专用、
-  全局快捷键、窗口标题、窗口位置偏好只写 `rust-launcher-state.json`；不要把启动器私有字段加进 mygo 的
-  `go-launcher-data.json`。主数据里的 `background_on_close` / `always_on_top` / `auto_hide` / `absolute_paths`
+- **偏好与数据分开**：窗口位置/大小/最大化、主题、强调色、图标大小、布局、滚轮切页（仅分页布局）、托盘专用、
+  全局快捷键、窗口标题、窗口位置偏好只写 `launcher-state.json`；不要把启动器私有字段加进 mygo 的
+  `launcher-data.json`。主数据里的 `background_on_close` / `always_on_top` / `auto_hide` / `absolute_paths`
   由设置面板改并随主数据保存；开户自启动读写注册表 Run 项。`--demo` 不写偏好。
 - **Shell 与图标**：Shell 菜单/属性/打开所在文件夹全在后台线程（界面只发 `Action`）；`IContextMenu`/`IShellFolder`
   等 vtable 手写按顺序抄 mygo；自定义图标收进 `custom-icons/`、自动更新写 `cached-icons/`，都是和 mygo 同形的 PNG。

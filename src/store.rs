@@ -1,4 +1,4 @@
-//! 数据：`go-launcher-data.json`，与 mygo 同构。
+//! 数据：`launcher-data.json`，与 mygo 同构。
 //!
 //! 文件里 `apps` 是全局池（按 GUID 引用），`categories` 是页面，页面里的 `slots` 是槽位，
 //! `null` 是**空白格**——空白是位置，不是缺失项。读写规则见 `docs/DATA.md`：
@@ -15,12 +15,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
 use crate::platform;
 
-/// 数据目录名，是磁盘格式的一部分（与 mygo 同名，方便直接读它的数据）。
-pub const DATA_DIR: &str = "mygo-launcher-data";
-/// 数据文件名，同样是磁盘格式的一部分。
-pub const SAVE_FILE: &str = "go-launcher-data.json";
+/// 数据目录名：启动器自己的目录，不再直接写 mygo 的目录。
+pub const DATA_DIR: &str = "rust-launcher-data";
+/// 旧版 / mygo 共用的数据目录；按需读取与复制引用的资源。
+pub const LEGACY_DATA_DIR: &str = "mygo-launcher-data";
+/// 数据文件名。
+pub const SAVE_FILE: &str = "launcher-data.json";
+/// 旧数据文件名（mygo 与上一版 rust-launcher 共用）；只作为按需回退读取。
+pub const LEGACY_SAVE_FILE: &str = "go-launcher-data.json";
 /// 写进 `version` 的格式版本；字段含义变了才升。
 pub const STORE_VERSION: i64 = 1;
 
@@ -164,6 +169,57 @@ pub struct Loaded {
     pub note: Option<String>,
 }
 
+/// 把旧目录里的单个引用文件按需复制到新目录，并改写保存路径。
+///
+/// 只在真正需要（保存数据/偏好）时调用，不会整目录复制 `mygo-launcher-data`。
+pub fn adopt_legacy_path(base: &Path, stored: &mut String) {
+    let trimmed = stored.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let legacy_abs = base.join(LEGACY_DATA_DIR);
+    let (rest, ansi_prefix) = if let Some(rest) = trimmed.strip_prefix("./mygo-launcher-data/") {
+        (rest.to_string(), Some("./"))
+    } else if let Some(rest) = trimmed.strip_prefix("mygo-launcher-data/") {
+        (rest.to_string(), Some(""))
+    } else if let Some(rest) = trimmed.strip_prefix("mygo-launcher-data\\") {
+        (rest.to_string(), Some(""))
+    } else {
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return;
+        }
+        let Ok(rel) = path.strip_prefix(&legacy_abs) else {
+            return;
+        };
+        (rel.to_string_lossy().into_owned(), None)
+    };
+    let source = legacy_abs.join(&rest);
+    if !source.is_file() {
+        return;
+    }
+    let target = base.join(DATA_DIR).join(&rest);
+    if !target.exists() {
+        if let Some(dir) = target.parent()
+            && fs::create_dir_all(dir).is_err()
+        {
+            return;
+        }
+        if fs::copy(&source, &target).is_err() {
+            return;
+        }
+    }
+    match ansi_prefix {
+        Some(prefix) => {
+            let rest = rest.replace('\\', "/");
+            *stored = format!("{prefix}{DATA_DIR}/{rest}");
+        }
+        None => {
+            *stored = target.to_string_lossy().into_owned();
+        }
+    }
+}
+
 impl Store {
     /// 空数据：一个空页面。
     pub fn empty(base: &Path) -> Store {
@@ -181,7 +237,7 @@ impl Store {
         };
         store.categories.push(Category {
             guid: new_guid(),
-            name: String::from("第一页"),
+            name: i18n::pick("第一页", "Page 1").to_string(),
             slots: Vec::new(),
         });
         store
@@ -190,7 +246,13 @@ impl Store {
     /// 演示数据：5 节 116 项，无路径（画占位图标）。测试与 `--demo` 用。
     pub fn demo() -> Store {
         let counts = [26usize, 33, 18, 24, 15];
-        let names = ["常用", "开发", "设计", "游戏", "系统"];
+        let names = [
+            i18n::pick("常用", "Common"),
+            i18n::pick("开发", "Development"),
+            i18n::pick("设计", "Design"),
+            i18n::pick("游戏", "Games"),
+            i18n::pick("系统", "System"),
+        ];
         let mut store = Store::empty(Path::new("."));
         store.categories.clear();
         for (section, (name, count)) in names.iter().zip(counts).enumerate() {
@@ -519,12 +581,41 @@ impl Store {
         let source = self.apps.get(guid)?.clone();
         let mut copy = source;
         copy.guid = new_guid();
-        copy.name = format!("{} 副本", copy.name);
+        copy.name = i18n::choose(format!("{} 副本", copy.name), format!("{} copy", copy.name));
         copy.runtime_ms = 0;
         let new_guid = copy.guid.clone();
         self.apps.insert(new_guid.clone(), copy);
         let slots = &mut self.categories[section].slots;
         let at = (slot + 1).min(slots.len());
+        slots.insert(at, Some(new_guid.clone()));
+        Some(new_guid)
+    }
+
+    /// 把一格里的条目复制一份放到另一页的 `at` 位置（新 GUID、名字加「副本/ copy」）。
+    pub fn duplicate_item_to(
+        &mut self,
+        from_section: usize,
+        from_slot: usize,
+        to_section: usize,
+        at: usize,
+    ) -> Option<String> {
+        if to_section >= self.categories.len() {
+            return None;
+        }
+        let guid = self
+            .categories
+            .get(from_section)?
+            .slots
+            .get(from_slot)?
+            .as_deref()?;
+        let mut copy = self.apps.get(guid)?.clone();
+        copy.guid = new_guid();
+        copy.name = i18n::choose(format!("{} 副本", copy.name), format!("{} copy", copy.name));
+        copy.runtime_ms = 0;
+        let new_guid = copy.guid.clone();
+        self.apps.insert(new_guid.clone(), copy);
+        let slots = &mut self.categories[to_section].slots;
+        let at = at.min(slots.len());
         slots.insert(at, Some(new_guid.clone()));
         Some(new_guid)
     }
@@ -558,7 +649,10 @@ impl Store {
         let source = self.categories.get(index)?.clone();
         self.categories.push(Category {
             guid: new_guid(),
-            name: format!("{} 副本", source.name),
+            name: i18n::choose(
+                format!("{} 副本", source.name),
+                format!("{} copy", source.name),
+            ),
             slots: source.slots,
         });
         Some(self.categories.len() - 1)
@@ -647,22 +741,47 @@ impl Store {
         env_form(&text).unwrap_or(text)
     }
 
-    /// 读数据文件；坏文件改名留底后以默认数据启动。
+    /// 读数据文件；优先新目录的新文件，旧文件按需回退读取，不主动复制整个目录。
     pub fn open(base: &Path) -> Loaded {
         let path = base.join(DATA_DIR).join(SAVE_FILE);
-        let data = match fs::read(&path) {
+        let read_path = if path.exists() {
+            path.clone()
+        } else {
+            [
+                base.join(DATA_DIR).join(LEGACY_SAVE_FILE),
+                base.join(LEGACY_DATA_DIR).join(LEGACY_SAVE_FILE),
+                base.join(LEGACY_DATA_DIR).join(SAVE_FILE),
+            ]
+            .into_iter()
+            .find(|candidate| candidate.exists())
+            .unwrap_or_else(|| path.clone())
+        };
+        if !read_path.exists() {
+            return Loaded {
+                store: Store::empty(base),
+                note: None,
+            };
+        }
+        let data = match fs::read(&read_path) {
             Ok(data) => data,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Loaded {
-                    store: Store::empty(base),
-                    note: None,
-                };
-            }
             Err(error) => {
                 // 文件在但读不出来（被占、没权限、同名目录）：留底，别让下一次保存盖掉它。
-                let note = quarantine(&path).map_or_else(
-                    || format!("数据文件读不出来（{error}），先用默认数据启动"),
-                    |kept| format!("数据文件读不出来（{error}），已留底到 {}", shown(&kept)),
+                let note = quarantine(&read_path).map_or_else(
+                    || {
+                        i18n::choose(
+                            format!("数据文件读不出来（{error}），先用默认数据启动"),
+                            format!("Cannot read data file ({error}); starting with defaults"),
+                        )
+                    },
+                    |kept| {
+                        i18n::choose(
+                            format!("数据文件读不出来（{error}），已留底到 {}", shown(&kept)),
+                            format!(
+                                "Cannot read data file ({error}); kept a copy at {}",
+                                shown(&kept)
+                            ),
+                        )
+                    },
                 );
                 return Loaded {
                     store: Store::empty(base),
@@ -673,12 +792,25 @@ impl Store {
         match parse(&data, base, &path) {
             Ok(store) => Loaded { store, note: None },
             Err(reason) => {
-                let note = quarantine(&path).map_or_else(
-                    || format!("数据文件不是有效的 store（{reason}），先用默认数据启动"),
+                let note = quarantine(&read_path).map_or_else(
+                    || {
+                        i18n::choose(
+                            format!("数据文件不是有效的 store（{reason}），先用默认数据启动"),
+                            format!(
+                                "Data file is not a valid store ({reason}); starting with defaults"
+                            ),
+                        )
+                    },
                     |kept| {
-                        format!(
-                            "数据文件不是有效的 store（{reason}），已留底到 {}",
-                            shown(&kept)
+                        i18n::choose(
+                            format!(
+                                "数据文件不是有效的 store（{reason}），已留底到 {}",
+                                shown(&kept)
+                            ),
+                            format!(
+                                "Data file is not a valid store ({reason}); kept a copy at {}",
+                                shown(&kept)
+                            ),
                         )
                     },
                 );
@@ -690,9 +822,14 @@ impl Store {
         }
     }
 
-    /// 原子保存：先写 `.tmp` 再 `rename`，并写上当前的 `version`。
+    /// 原子保存：先写 `.tmp` 再 `rename`，并写上当前的 `version`；旧目录引用到的图标按需复制过来。
     pub fn save(&mut self) -> Result<usize, String> {
         self.version = STORE_VERSION;
+        let base = self.base.clone();
+        for item in self.apps.values_mut() {
+            adopt_legacy_path(&base, &mut item.icon);
+            adopt_legacy_path(&base, &mut item.link);
+        }
         let out = StoreOut {
             version: self.version,
             apps: &self.apps,
@@ -705,13 +842,33 @@ impl Store {
                 background_on_close: self.settings.background_on_close,
             },
         };
-        let data = serde_json::to_vec_pretty(&out).map_err(|e| format!("序列化失败：{e}"))?;
+        let data = serde_json::to_vec_pretty(&out).map_err(|e| {
+            i18n::choose(
+                format!("序列化失败：{e}"),
+                format!("Serialization failed: {e}"),
+            )
+        })?;
         if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+            fs::create_dir_all(dir).map_err(|e| {
+                i18n::choose(
+                    format!("建目录失败：{e}"),
+                    format!("Failed to create folder: {e}"),
+                )
+            })?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &data).map_err(|e| format!("写临时文件失败：{e}"))?;
-        fs::rename(&tmp, &self.path).map_err(|e| format!("替换数据文件失败：{e}"))?;
+        fs::write(&tmp, &data).map_err(|e| {
+            i18n::choose(
+                format!("写临时文件失败：{e}"),
+                format!("Failed to write temporary file: {e}"),
+            )
+        })?;
+        fs::rename(&tmp, &self.path).map_err(|e| {
+            i18n::choose(
+                format!("替换数据文件失败：{e}"),
+                format!("Failed to replace data file: {e}"),
+            )
+        })?;
         Ok(data.len())
     }
 }
@@ -746,7 +903,7 @@ pub fn parse(data: &[u8], base: &Path, path: &Path) -> Result<Store, String> {
     if store.categories.is_empty() {
         store.categories.push(Category {
             guid: new_guid(),
-            name: String::from("第一页"),
+            name: i18n::pick("第一页", "Page 1").to_string(),
             slots: Vec::new(),
         });
     }
@@ -755,7 +912,7 @@ pub fn parse(data: &[u8], base: &Path, path: &Path) -> Result<Store, String> {
             category.guid = new_guid();
         }
         if category.name.is_empty() {
-            category.name = String::from("未命名");
+            category.name = i18n::pick("未命名", "Untitled").to_string();
         }
     }
     Ok(store)
@@ -823,9 +980,14 @@ pub fn is_url_file(path: &str) -> bool {
 ///
 /// 文件是 Explorer 写的 INI，可能是 UTF-8（带或不带 BOM），也可能是 UTF-16LE。
 pub fn resolve_internet_shortcut(path: &Path) -> Result<String, String> {
-    let data = fs::read(path).map_err(|e| format!("读不出网址快捷方式：{e}"))?;
+    let data = fs::read(path).map_err(|e| {
+        i18n::choose(
+            format!("读不出网址快捷方式：{e}"),
+            format!("Cannot read URL shortcut: {e}"),
+        )
+    })?;
     if data.len() > 1 << 20 {
-        return Err(String::from("网址快捷方式太大"));
+        return Err(i18n::pick("网址快捷方式太大", "URL shortcut is too large").to_string());
     }
     let text = decode_ini_text(&data);
     let mut in_section = false;
@@ -855,7 +1017,7 @@ pub fn resolve_internet_shortcut(path: &Path) -> Result<String, String> {
         }
         return Ok(url.to_string());
     }
-    Err(String::from(".url 文件里没有 URL"))
+    Err(i18n::pick(".url 文件里没有 URL", "No URL in .url file").to_string())
 }
 
 fn decode_ini_text(data: &[u8]) -> String {
@@ -1105,6 +1267,68 @@ mod tests {
         let mut store = Store::empty(base);
         store.settings.absolute_paths = false;
         store
+    }
+
+    #[test]
+    fn legacy_data_is_read_lazily_and_assets_copy_on_save() {
+        let base = std::env::temp_dir().join(format!(
+            "rust-launcher-migrate-{}-{}",
+            std::process::id(),
+            new_guid()
+        ));
+        let legacy = base.join(LEGACY_DATA_DIR);
+        fs::create_dir_all(legacy.join("custom-icons")).expect("建旧目录");
+        fs::write(
+            legacy.join(LEGACY_SAVE_FILE),
+            br#"{"version":1,"apps":{"g":{"guid":"g","name":"Tool","path":"C:\\x\\tool.exe","icon":"./mygo-launcher-data/custom-icons/a.png"}},"categories":[{"guid":"p","name":"P","slots":["g"]}]}"#,
+        )
+        .expect("写旧数据");
+        fs::write(legacy.join("custom-icons").join("a.png"), b"png").expect("写旧图标");
+        fs::write(legacy.join("custom-icons").join("unused.png"), b"unused").expect("写未引用图标");
+
+        let mut store = Store::open(&base).store;
+        assert_eq!(
+            store.apps.get("g").map(|i| i.name.as_str()),
+            Some("Tool"),
+            "新文件不存在时按需读取旧数据"
+        );
+        assert!(
+            !base.join(DATA_DIR).exists(),
+            "打开时不会直接复制整个旧目录"
+        );
+        assert_eq!(store.path, base.join(DATA_DIR).join(SAVE_FILE));
+
+        store.save().expect("保存到新文件");
+        let target = base.join(DATA_DIR);
+        assert!(
+            target.join(SAVE_FILE).exists(),
+            "保存时写出 launcher-data.json"
+        );
+        assert!(!target.join("cached-icons").exists());
+        assert!(
+            target.join("custom-icons").join("a.png").exists(),
+            "引用的图标按需复制"
+        );
+        assert!(
+            !target.join("custom-icons").join("unused.png").exists(),
+            "未引用的旧文件不复制"
+        );
+        assert_eq!(
+            store.apps.get("g").map(|i| i.icon.as_str()),
+            Some("./rust-launcher-data/custom-icons/a.png"),
+            "引用路径改到新目录"
+        );
+        assert!(
+            legacy.join(LEGACY_SAVE_FILE).exists(),
+            "旧目录保留给 mygo 继续用"
+        );
+        let reopened = Store::open(&base).store;
+        assert!(reopened.apps.contains_key("g"));
+        assert_eq!(
+            reopened.apps.get("g").map(|i| i.icon.as_str()),
+            Some("./rust-launcher-data/custom-icons/a.png")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

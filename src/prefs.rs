@@ -10,9 +10,11 @@ use cpui::{Appearance, Color, Shortcut, Theme};
 use serde::{Deserialize, Serialize};
 
 use crate::grid::IconSize;
+use crate::i18n::{self, Lang};
 use crate::store::DATA_DIR;
 
-pub const STATE_FILE: &str = "rust-launcher-state.json";
+pub const STATE_FILE: &str = "launcher-state.json";
+pub const LEGACY_STATE_FILE: &str = "rust-launcher-state.json";
 pub const DEFAULT_W: f32 = 920.0;
 pub const DEFAULT_H: f32 = 640.0;
 pub const MIN_W: f32 = 640.0;
@@ -48,6 +50,26 @@ pub enum WindowPosition {
     Last,
     Cursor,
     Center,
+}
+
+/// 界面语言偏好；默认跟随系统首选语言。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguagePref {
+    #[default]
+    System,
+    Zh,
+    En,
+}
+
+impl LanguagePref {
+    pub fn resolve(self) -> Lang {
+        match self {
+            LanguagePref::System => i18n::system_language(),
+            LanguagePref::Zh => Lang::Zh,
+            LanguagePref::En => Lang::En,
+        }
+    }
 }
 
 /// 记住的窗口位置与大小（逻辑像素）。
@@ -102,31 +124,6 @@ pub enum LayoutPref {
     Scroll,
 }
 
-/// 搜索匹配范围；默认匹配名称与路径，参数可选。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SearchPrefs {
-    pub path: bool,
-    pub args: bool,
-}
-
-impl Default for SearchPrefs {
-    /// 名称总是参与匹配；路径默认参与，参数默认不参与。
-    fn default() -> SearchPrefs {
-        SearchPrefs {
-            path: true,
-            args: false,
-        }
-    }
-}
-
-impl SearchPrefs {
-    /// 新偏好默认：名称 + 路径参与匹配，参数不参与。
-    pub fn standard() -> SearchPrefs {
-        SearchPrefs::default()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -136,8 +133,8 @@ pub struct Prefs {
     pub icon_size: IconSize,
     /// 上次使用的布局；搜索时仍临时切到卷轴。
     pub layout: LayoutPref,
-    /// 搜索范围。
-    pub search: SearchPrefs,
+    /// 界面语言；默认跟随系统。
+    pub language: LanguagePref,
     /// 强调色：空或预设 id（`bang-1`…`bang-5`），或自定义的 `#rrggbb`。
     pub accent: String,
     /// 滚轮切换页面（开启后 Shift+滚轮滚动，关闭时相反）。
@@ -161,7 +158,7 @@ impl Default for Prefs {
             theme: ThemePref::default(),
             icon_size: IconSize::default(),
             layout: LayoutPref::default(),
-            search: SearchPrefs::standard(),
+            language: LanguagePref::default(),
             accent: String::new(),
             wheel_pages: true,
             tray_only: false,
@@ -178,16 +175,24 @@ impl Prefs {
         base.join(DATA_DIR).join(STATE_FILE)
     }
 
-    /// 读偏好；文件不存在、读不出或不是有效 JSON 都回到默认值。
+    /// 读偏好：优先新文件，其次旧目录/旧文件名按需回退，不主动复制整个目录。
     pub fn load(base: &Path) -> Prefs {
-        let data = match fs::read(Prefs::path(base)) {
-            Ok(data) => data,
-            Err(_) => return Prefs::default(),
-        };
-        match serde_json::from_slice::<Prefs>(&data) {
-            Ok(prefs) => prefs.sanitize(),
-            Err(_) => Prefs::default(),
+        let candidates = [
+            Prefs::path(base),
+            base.join(DATA_DIR).join(LEGACY_STATE_FILE),
+            base.join(crate::store::LEGACY_DATA_DIR)
+                .join(LEGACY_STATE_FILE),
+            base.join(crate::store::LEGACY_DATA_DIR).join(STATE_FILE),
+        ];
+        for path in candidates {
+            let Ok(data) = fs::read(path) else {
+                continue;
+            };
+            if let Ok(prefs) = serde_json::from_slice::<Prefs>(&data) {
+                return prefs.sanitize();
+            }
         }
+        Prefs::default()
     }
 
     /// 把读进来的异常值收回到默认值。
@@ -209,16 +214,38 @@ impl Prefs {
         self
     }
 
-    /// 原子保存：先写 `.tmp` 再 `rename`。
+    /// 原子保存：先写 `.tmp` 再 `rename`；旧目录里的程序图标按需复制到新目录。
     pub fn save(&self, base: &Path) -> Result<(), String> {
         let path = Prefs::path(base);
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+            fs::create_dir_all(dir).map_err(|e| {
+                i18n::choose(
+                    format!("建目录失败：{e}"),
+                    format!("Failed to create folder: {e}"),
+                )
+            })?;
         }
-        let data = serde_json::to_vec_pretty(self).map_err(|e| format!("序列化失败：{e}"))?;
+        let mut to_save = self.clone();
+        crate::store::adopt_legacy_path(base, &mut to_save.app_icon);
+        let data = serde_json::to_vec_pretty(&to_save).map_err(|e| {
+            i18n::choose(
+                format!("序列化失败：{e}"),
+                format!("Serialization failed: {e}"),
+            )
+        })?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, data).map_err(|e| format!("写临时文件失败：{e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("替换偏好文件失败：{e}"))?;
+        fs::write(&tmp, data).map_err(|e| {
+            i18n::choose(
+                format!("写临时文件失败：{e}"),
+                format!("Failed to write temporary file: {e}"),
+            )
+        })?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            i18n::choose(
+                format!("替换偏好文件失败：{e}"),
+                format!("Failed to replace preferences file: {e}"),
+            )
+        })?;
         Ok(())
     }
 
@@ -437,6 +464,7 @@ mod tests {
         assert!(!prefs.tray_only);
         assert_eq!(prefs.window_position, WindowPosition::Last);
         assert_eq!(prefs.window_title(), APP_TITLE);
+        assert_eq!(prefs.language, LanguagePref::System);
     }
 
     #[test]
@@ -453,17 +481,14 @@ mod tests {
             theme: ThemePref::Dark,
             icon_size: IconSize::Large,
             layout: LayoutPref::Paged,
-            search: SearchPrefs {
-                path: false,
-                args: true,
-            },
+            language: LanguagePref::En,
             accent: String::from("#112233"),
             wheel_pages: false,
             tray_only: true,
             shortcut: String::from("mod-shift-space"),
             title: String::from("我的启动器"),
             window_position: WindowPosition::Cursor,
-            app_icon: String::from("./mygo-launcher-data/custom-icons/my.png"),
+            app_icon: String::from("./rust-launcher-data/custom-icons/my.png"),
         };
         prefs.save(&base).expect("能保存");
         assert_eq!(Prefs::load(&base), prefs);
@@ -495,9 +520,27 @@ mod tests {
         assert_eq!(loaded.theme, ThemePref::Light);
         assert_eq!(loaded.accent, "");
         assert_eq!(loaded.shortcut, "");
-        assert!(loaded.search.path, "缺键的旧偏好按默认搜索范围");
         assert_eq!(loaded.layout, LayoutPref::Scroll);
         assert_eq!(loaded.icon_size, IconSize::Medium);
+    }
+
+    #[test]
+    fn legacy_state_is_read_lazily_and_saved_with_new_name() {
+        let base = temp_dir("lazy-state");
+        let legacy_dir = base.join(crate::store::LEGACY_DATA_DIR);
+        fs::create_dir_all(&legacy_dir).expect("建旧目录");
+        fs::write(
+            legacy_dir.join(LEGACY_STATE_FILE),
+            br#"{"theme":"dark","language":"en"}"#,
+        )
+        .expect("写旧偏好");
+        let prefs = Prefs::load(&base);
+        assert_eq!(prefs.theme, ThemePref::Dark);
+        assert_eq!(prefs.language, LanguagePref::En);
+        assert!(!base.join(DATA_DIR).exists(), "读取旧偏好不复制目录");
+        prefs.save(&base).expect("保存新偏好");
+        assert!(Prefs::path(&base).exists(), "保存为 launcher-state.json");
+        assert!(legacy_dir.join(LEGACY_STATE_FILE).exists(), "旧偏好保留");
     }
 
     #[test]

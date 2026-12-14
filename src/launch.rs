@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use crate::i18n;
 use crate::platform;
 use crate::store::{AppItem, Store};
 
@@ -33,7 +34,7 @@ pub fn plan(store: &Store, item: &AppItem) -> Result<Target, String> {
                 elevated: false,
             });
         }
-        return Err(String::from("这一格还没有路径"));
+        return Err(i18n::pick("这一格还没有路径", "This item has no path").to_string());
     }
     if crate::store::is_shell_target(&item.path) {
         // 网址、shell: URI 与 ::{CLSID} 命名空间原样交给 shell，不当文件路径拼接。

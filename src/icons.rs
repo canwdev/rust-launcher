@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use cpui::{Bitmap, Waker};
 
+use crate::i18n;
 use crate::platform;
 
 /// 同时留在内存里的图标张数。64×64 RGBA 一张 16 KB，256 张约 4 MB；不设上限，条目一多就是几十 MB。
@@ -208,16 +209,28 @@ impl Icons {
 }
 
 /// 把用户选的图标（图片、`.ico` 或程序/库里的第 `index` 个资源）收进
-/// `mygo-launcher-data/custom-icons/`，返回与 mygo 同形的相对路径。
+/// `rust-launcher-data/custom-icons/`，返回与 mygo 同形的相对路径。
 ///
 /// 这样数据文件里的 `icon` 字段与 mygo 兼容：两边都能直接显示这张 PNG。
 pub fn import_custom_icon(base: &Path, source: &Path, index: i32) -> Result<String, String> {
-    export_icon(base, "custom-icons", source, index, "写自定义图标失败")
+    export_icon(
+        base,
+        "custom-icons",
+        source,
+        index,
+        i18n::pick("写自定义图标失败", "Failed to write custom icon"),
+    )
 }
 
 /// 与 mygo 同形的自动图标缓存：抽出图标写成 PNG 放进 `cached-icons/`。
 pub fn export_cached_icon(base: &Path, source: &Path) -> Result<String, String> {
-    export_icon(base, "cached-icons", source, 0, "写图标缓存失败")
+    export_icon(
+        base,
+        "cached-icons",
+        source,
+        0,
+        i18n::pick("写图标缓存失败", "Failed to write icon cache"),
+    )
 }
 
 fn export_icon(
@@ -233,9 +246,14 @@ fn export_icon(
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let png = if ext == "png" {
-        let data = fs::read(source).map_err(|e| format!("图标读不出来：{e}"))?;
+        let data = fs::read(source).map_err(|e| {
+            i18n::choose(
+                format!("图标读不出来：{e}"),
+                format!("Cannot read icon: {e}"),
+            )
+        })?;
         if data.len() > 8 * 1024 * 1024 {
-            return Err(String::from("图标文件太大"));
+            return Err(i18n::pick("图标文件太大", "Icon file is too large").to_string());
         }
         if Bitmap::from_png(&data).is_err() {
             return Err(String::from("这不是一张能读的 PNG 图片"));
@@ -252,7 +270,12 @@ fn export_icon(
         encode_png_rgba(w, h, &rgba)
     };
     let dir = base.join(crate::store::DATA_DIR).join(folder);
-    fs::create_dir_all(&dir).map_err(|e| format!("建图标目录失败：{e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        i18n::choose(
+            format!("建图标目录失败：{e}"),
+            format!("Failed to create icon folder: {e}"),
+        )
+    })?;
     let stem = source
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -462,7 +485,7 @@ mod tests {
         fs::write(&source, png).expect("写源图");
         let stored = import_custom_icon(&base, &source, 0).expect("能收进自定义图标");
         assert!(
-            stored.starts_with("./mygo-launcher-data/custom-icons/"),
+            stored.starts_with("./rust-launcher-data/custom-icons/"),
             "{stored}"
         );
         assert!(stored.ends_with(".png"));
