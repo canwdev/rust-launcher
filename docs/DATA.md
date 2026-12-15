@@ -156,8 +156,13 @@ M2 起写侧已经接到界面：拖入、新建、编辑、改名、复制、�
 - 编辑对话框选自定义图标时，图片 / `.ico` / 程序或库的图标序号（`is_icon_index_target`）会被收成 PNG 放进
   `rust-launcher-data/custom-icons/`，`icon` 写 `./rust-launcher-data/custom-icons/<名字>-<时间>-<序号>.png`；
   与 mygo 同形，两边都能显示。
-- 「更新图标」/「更新全部图标」按 mygo 的同序（`link` 优先于目标）重新抽取，写成 PNG 放进
-  `rust-launcher-data/cached-icons/`；自定义图标不动。
+- 「更新图标」/「更新全部图标」按 mygo 的行为重做：`link` 优先于目标；图片与 `.ico` 取内容本身，
+  其余交给 Shell（含 `::{CLSID}` / `shell:` 系统图标）；写成 PNG 放进 `rust-launcher-data/cached-icons/`，
+  自定义图标不动。编辑条目里「清除」图标再点「更新图标」会从路径重新生成。
+- 替换、删除条目/页面、清除程序图标或更新全部图标后，会清理 `cached-icons/` 与 `custom-icons/`
+  里不再被任何条目或程序图标引用的文件（参考 mygo 的 `pruneIcons`，启动时也清理一次）。
+- 图标抽取的像素尺寸跟随当前显示器最高缩放（64 DIP × 最大缩放），自定义图标最长边收在 256px；
+  图片支持 PNG/JPEG/WebP（CPUI 能解的格式），SVG/GIF/BMP 走 Shell 图标兜底。
 
 ## 启动器偏好
 
@@ -182,7 +187,7 @@ rust-launcher 自己的偏好另存在同一数据目录的 `launcher-state.json
 ```
 
 - `window`：`x`/`y` 可为 `null`（没记过位置就居中打开）；宽高限制在 640×420 以上，异常值回到 920×640。
-- `theme`：`system` / `light` / `dark`；`accent` 空或预设 id（`bang-1`…`bang-5`）或自定义 `#rrggbb`；旧偏好里的 `search` 字段会被忽略。
+- `theme`：`system` / `light` / `dark`；`accent` 空（默认橙色）、Rust 调色盘预设 id（`rust-dark-blue` / `rust-orange` / `rust-blue` / `rust-silver` / `rust-green`，75% 颜色）或自定义 `#rrggbb`；旧的 `bang-1`…`bang-5` 按位置映射到新预设；旧偏好里的 `search` 字段会被忽略。
 - `icon_size`（`small`/`medium`/`large`）、`layout`（`paged`/`scroll`）、`language`（`system`/`zh`/`en`，默认跟着系统首选语言）、
   `wheel_pages`（默认 `true`，仅分页布局生效）、`tray_only`（默认 `false`，需配合数据里的 `background_on_close`）、
   `window_position`（`last`/`cursor`/`center`，默认 `last`）。

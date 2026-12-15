@@ -686,8 +686,13 @@ impl Store {
     /// 与 mygo 的 `updateIcon` 同序；它只存 PNG 缓存，这里直接存位图，先按同一顺序找来源。
     /// Shell 命名空间（回收站、此电脑）交给平台按解析名取图标。
     pub fn icon_source(&self, item: &AppItem) -> Option<PathBuf> {
-        for candidate in [&item.icon, &item.link, &item.path] {
+        for (index, candidate) in [&item.icon, &item.link, &item.path].iter().enumerate() {
             if candidate.is_empty() {
+                continue;
+            }
+            // 与 mygo 的 allowedIcon 一致：只有启动器目录里的图标（cached/custom）直接显示，
+            // 外部路径等「更新图标」收进 custom-icons 后再显示。
+            if index == 0 && !crate::icons::allowed_icon(candidate) {
                 continue;
             }
             if let Some(shell) = shell_namespace_path(candidate) {
@@ -707,6 +712,21 @@ impl Store {
             }
         }
         None
+    }
+
+    /// 启动用路径：没有扩展名的裸命令（`pwsh`、`notepad`）先按 PATH + PATHEXT 找，
+    /// 其余照常解析基准目录与快捷方式。
+    pub fn resolve_launch(&self, path: &str) -> PathBuf {
+        if path.trim().is_empty() {
+            return PathBuf::new();
+        }
+        if is_shell_target(path) {
+            return PathBuf::from(expand_env(path));
+        }
+        if let Some(found) = which(path.trim()) {
+            return found;
+        }
+        self.resolve(path)
     }
 
     /// 存盘形式 → 绝对路径：展开 `%VAR%`，相对路径接在基准目录后面。
@@ -950,10 +970,14 @@ pub fn is_shell_target(path: &str) -> bool {
 }
 
 /// 只有 Shell 命名空间（`::{}` 与 `shell:`）才按解析名取图标；网址不取。
-fn shell_namespace_path(path: &str) -> Option<String> {
+pub fn is_shell_namespace(path: &str) -> bool {
     let text = path.trim();
     let lower = text.to_ascii_lowercase();
-    (text.starts_with("::") || lower.starts_with("shell:")).then(|| text.to_string())
+    text.starts_with("::") || lower.starts_with("shell:")
+}
+
+fn shell_namespace_path(path: &str) -> Option<String> {
+    is_shell_namespace(path).then(|| path.trim().to_string())
 }
 
 /// 可以按序号从里面取图标的文件：`.ico` 与程序/库的图标资源。
@@ -1702,6 +1726,21 @@ mod tests {
         assert_eq!(
             item.icon,
             Path::new("tools").join("note.exe").to_string_lossy()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bare_commands_resolve_through_path_and_pathext() {
+        let store = Store::empty(Path::new("C:\\base"));
+        let resolved = store.resolve_launch("cmd");
+        assert!(
+            resolved
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("cmd.exe"),
+            "{}",
+            resolved.display()
         );
     }
 }

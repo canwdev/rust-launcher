@@ -4,4 +4,5 @@
 *.pdb
 tests/snapshots/**/*.new.png
 tests/snapshots/**/*.diff.png
+/resources/.render/
 /.workbuddy/

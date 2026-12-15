@@ -10,6 +10,11 @@ pub fn icon_rgba(_path: &str, _px: u32, _index: i32) -> Option<(u32, u32, Vec<u8
     None
 }
 
+/// 图标提取的像素尺寸：非 Windows 固定一倍。
+pub fn icon_pixels(dip: f32) -> u32 {
+    (dip.ceil() as u32).clamp(32, 512)
+}
+
 /// ShellExecuteExW 的替代：非 Windows 不启动程序。
 pub fn shell_execute(_file: &str, _args: &str, _dir: &str, _elevated: bool) -> Result<(), String> {
     Err(i18n::pick(

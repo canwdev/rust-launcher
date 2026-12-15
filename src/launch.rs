@@ -45,7 +45,10 @@ pub fn plan(store: &Store, item: &AppItem) -> Result<Target, String> {
             elevated: false,
         });
     }
-    let file = store.resolve(&item.path).to_string_lossy().into_owned();
+    let file = store
+        .resolve_launch(&item.path)
+        .to_string_lossy()
+        .into_owned();
     let elevated = item.run_as_admin;
     if !is_shortcut(&file) {
         return Ok(Target {

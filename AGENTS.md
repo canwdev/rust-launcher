@@ -72,7 +72,7 @@ CPUI_UPDATE_SNAPSHOTS=1 cargo test snapshots   # 改了界面后重录参考图
 ## 测试
 
 - 行为测试用 `cpui-test` 的 `Harness`：不开窗口，按角色/文字找控件，也能 `click_at`、`scroll_at`、`key`。
-- 115 个离线用例（另 2 个联网更新用例默认忽略）：界面行为 + 6 张快照 + CLaunch 导入 + 图标缓存 + 启动计划 +
+- 128 个离线用例（另 2 个联网更新用例默认忽略）：界面行为 + 6 张快照 + CLaunch 导入 + 图标缓存 + 启动计划 +
   数据读写与旧目录迁移 + 偏好 + 更新 + 桌面集成 + Windows 平台（真抽 `shell32.dll` / Shell 命名空间图标、
   建回收站系统菜单、真 `ShellExecuteExW` 启动）。
   **吸顶、命中、跳转三者是一组**，改其中任何一个都要重跑。搜索是卷轴视图的过滤层，改 `view_cells` /

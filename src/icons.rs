@@ -18,8 +18,6 @@ use crate::platform;
 
 /// 同时留在内存里的图标张数。64×64 RGBA 一张 16 KB，256 张约 4 MB；不设上限，条目一多就是几十 MB。
 pub const CACHE_CAP: usize = 256;
-/// 抽取尺寸：比最大档（54）大一点，缩小时由 CPUI 自己平均。
-pub const ICON_PX: u32 = 64;
 
 /// 一张图的身份：路径加修改时间，换了内容才算另一张。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -208,74 +206,154 @@ impl Icons {
     }
 }
 
-/// 把用户选的图标（图片、`.ico` 或程序/库里的第 `index` 个资源）收进
-/// `rust-launcher-data/custom-icons/`，返回与 mygo 同形的相对路径。
-///
-/// 这样数据文件里的 `icon` 字段与 mygo 兼容：两边都能直接显示这张 PNG。
-pub fn import_custom_icon(base: &Path, source: &Path, index: i32) -> Result<String, String> {
-    export_icon(
-        base,
-        "custom-icons",
-        source,
-        index,
-        i18n::pick("写自定义图标失败", "Failed to write custom icon"),
-    )
-}
-
-/// 与 mygo 同形的自动图标缓存：抽出图标写成 PNG 放进 `cached-icons/`。
-pub fn export_cached_icon(base: &Path, source: &Path) -> Result<String, String> {
-    export_icon(
-        base,
-        "cached-icons",
-        source,
-        0,
-        i18n::pick("写图标缓存失败", "Failed to write icon cache"),
-    )
-}
-
-fn export_icon(
-    base: &Path,
-    folder: &str,
-    source: &Path,
-    index: i32,
-    write_error: &str,
-) -> Result<String, String> {
-    let source_text = source.to_string_lossy();
-    let ext = source
+/// 图标扩展名：图片可以直接当自定义图标。
+pub fn is_icon_image(path: &Path) -> bool {
+    let ext = path
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let png = if ext == "png" {
-        let data = fs::read(source).map_err(|e| {
-            i18n::choose(
-                format!("图标读不出来：{e}"),
-                format!("Cannot read icon: {e}"),
-            )
-        })?;
-        if data.len() > 8 * 1024 * 1024 {
-            return Err(i18n::pick("图标文件太大", "Icon file is too large").to_string());
-        }
-        if Bitmap::from_png(&data).is_err() {
-            return Err(String::from("这不是一张能读的 PNG 图片"));
-        }
-        data
-    } else {
-        let Some((w, h, rgba)) = platform::icon_rgba(&source_text, ICON_PX, index) else {
-            return Err(if index > 0 {
-                String::from("这个图标序号不存在")
-            } else {
-                String::from("这个文件里没有可用图标")
-            });
-        };
-        encode_png_rgba(w, h, &rgba)
-    };
-    let dir = base.join(crate::store::DATA_DIR).join(folder);
-    fs::create_dir_all(&dir).map_err(|e| {
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg"
+    )
+}
+
+/// 是不是启动器自动生成/缓存的图标（空串也算，表示还没有生成过）。
+pub fn is_auto_icon(icon: &str) -> bool {
+    if icon.trim().is_empty() {
+        return true;
+    }
+    let normalized = icon.replace('\\', "/").to_ascii_lowercase();
+    normalized.contains("cached-icons/")
+}
+
+/// 是不是用户选的自定义图标。
+pub fn is_custom_icon(icon: &str) -> bool {
+    if icon.trim().is_empty() {
+        return false;
+    }
+    let normalized = icon.replace('\\', "/").to_ascii_lowercase();
+    normalized.contains("custom-icons/")
+}
+
+/// 视图允许显示的图标：自动生成的、自定义的，或空（用占位）。
+pub fn allowed_icon(icon: &str) -> bool {
+    icon.trim().is_empty() || is_auto_icon(icon) || is_custom_icon(icon)
+}
+
+/// 把图片解码成位图；只支持 CPUI 能解的 PNG/JPEG/WebP。
+fn decode_image(path: &Path) -> Result<Bitmap, String> {
+    let meta = fs::metadata(path).map_err(|e| {
         i18n::choose(
-            format!("建图标目录失败：{e}"),
-            format!("Failed to create icon folder: {e}"),
+            format!("图标读不出来：{e}"),
+            format!("Cannot read icon: {e}"),
         )
     })?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(i18n::pick("图标文件太大", "Icon file is too large").to_string());
+    }
+    let data = fs::read(path).map_err(|e| {
+        i18n::choose(
+            format!("图标读不出来：{e}"),
+            format!("Cannot read icon: {e}"),
+        )
+    })?;
+    let ext = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let decoded = match ext.as_str() {
+        "png" => Bitmap::from_png(&data),
+        "jpg" | "jpeg" => Bitmap::from_jpeg(&data),
+        "webp" => Bitmap::from_webp(&data),
+        _ => {
+            return Err(i18n::pick(
+                "这个图标文件不是支持的图片或图标",
+                "This icon is not a supported image or icon",
+            )
+            .to_string());
+        }
+    };
+    let bitmap = decoded.map_err(|_| {
+        i18n::pick(
+            "这个图标文件不是图片或图标",
+            "This icon is not an image or icon",
+        )
+        .to_string()
+    })?;
+    let (w, h) = bitmap.size();
+    if u64::from(w) * u64::from(h) > 40_000_000 {
+        return Err(i18n::pick("图标图片过大", "The icon image is too large").to_string());
+    }
+    Ok(bitmap)
+}
+
+/// 按面积平均缩放 RGBA（带 alpha 加权，避免发黑）。
+fn scale_rgba(sw: u32, sh: u32, rgba: &[u8], dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    let sx = sw as f32 / dw as f32;
+    let sy = sh as f32 / dh as f32;
+    for y in 0..dh {
+        let y0 = y as f32 * sy;
+        let y1 = ((y + 1) as f32 * sy).min(sh as f32);
+        let iy0 = y0.floor() as u32;
+        let iy1 = y1.ceil().min(sh as f32) as u32;
+        for x in 0..dw {
+            let x0 = x as f32 * sx;
+            let x1 = ((x + 1) as f32 * sx).min(sw as f32);
+            let ix0 = x0.floor() as u32;
+            let ix1 = x1.ceil().min(sw as f32) as u32;
+            let (mut ar, mut ag, mut ab, mut aa, mut weight) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+            for py in iy0..iy1 {
+                let wy = ((py + 1) as f32).min(y1) - (py as f32).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for px in ix0..ix1 {
+                    let wx = ((px + 1) as f32).min(x1) - (px as f32).max(x0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let at = ((py * sw + px) * 4) as usize;
+                    let a = u32::from(rgba[at + 3]);
+                    if a == 0 {
+                        continue;
+                    }
+                    let af = a as f32;
+                    ar += rgba[at] as f32 * af * w;
+                    ag += rgba[at + 1] as f32 * af * w;
+                    ab += rgba[at + 2] as f32 * af * w;
+                    aa += af * w;
+                    weight += w;
+                }
+            }
+            let at = ((y * dw + x) * 4) as usize;
+            if aa > 0.0 && weight > 0.0 {
+                out[at] = (ar / aa).clamp(0.0, 255.0).round() as u8;
+                out[at + 1] = (ag / aa).clamp(0.0, 255.0).round() as u8;
+                out[at + 2] = (ab / aa).clamp(0.0, 255.0).round() as u8;
+                out[at + 3] = (aa / weight).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    out
+}
+
+fn shrink_bitmap(bitmap: Bitmap, max_side: u32) -> Bitmap {
+    let (w, h) = bitmap.size();
+    let side = w.max(h);
+    if side <= max_side || side == 0 {
+        return bitmap;
+    }
+    let scale = max_side as f32 / side as f32;
+    let dw = ((w as f32 * scale).round() as u32).max(1);
+    let dh = ((h as f32 * scale).round() as u32).max(1);
+    let rgba = scale_rgba(w, h, bitmap.rgba(), dw, dh);
+    Bitmap::from_rgba(dw, dh, rgba).unwrap_or(bitmap)
+}
+
+fn sanitize_stem(source: &Path) -> String {
     let stem = source
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -288,11 +366,22 @@ fn export_icon(
         })
         .take(48)
         .collect();
-    let stem = if stem.trim().is_empty() {
+    if stem.trim().is_empty() {
         String::from("icon")
     } else {
         stem
-    };
+    }
+}
+
+fn save_png(base: &Path, folder: &str, name_base: &Path, png: &[u8]) -> Result<String, String> {
+    let dir = base.join(crate::store::DATA_DIR).join(folder);
+    fs::create_dir_all(&dir).map_err(|e| {
+        i18n::choose(
+            format!("建图标目录失败：{e}"),
+            format!("Failed to create icon folder: {e}"),
+        )
+    })?;
+    let stem = sanitize_stem(name_base);
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -301,8 +390,122 @@ fn export_icon(
         "{stem}-{stamp}-{}.png",
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
-    fs::write(dir.join(&name), png).map_err(|e| format!("{write_error}：{e}"))?;
+    fs::write(dir.join(&name), png).map_err(|e| {
+        i18n::choose(
+            format!("写图标文件失败：{e}"),
+            format!("Failed to write icon file: {e}"),
+        )
+    })?;
     Ok(format!("./{}/{folder}/{name}", crate::store::DATA_DIR))
+}
+
+fn save_bitmap(
+    base: &Path,
+    folder: &str,
+    source: &Path,
+    bitmap: Bitmap,
+    max_side: u32,
+) -> Result<String, String> {
+    let bitmap = shrink_bitmap(bitmap, max_side);
+    let (w, h) = bitmap.size();
+    let png = encode_png_rgba(w, h, bitmap.rgba());
+    save_png(base, folder, source, &png)
+}
+
+/// 把用户选的图标（图片、`.ico` 或程序/库里的第 `index` 个资源）收进
+/// `rust-launcher-data/custom-icons/`，返回与 mygo 同形的相对路径。
+pub fn import_custom_icon(base: &Path, source: &Path, index: i32) -> Result<String, String> {
+    if source.as_os_str().is_empty() {
+        return Ok(String::new());
+    }
+    let source_text = source.to_string_lossy();
+    if is_icon_image(source) {
+        let bitmap = decode_image(source)?;
+        return save_bitmap(base, "custom-icons", source, bitmap, 256);
+    }
+    if crate::store::is_icon_index_target(&source_text) {
+        let Some((w, h, rgba)) = platform::icon_rgba(&source_text, 256, index) else {
+            return Err(if index != 0 {
+                i18n::pick("这个图标序号不存在", "This icon index does not exist").to_string()
+            } else {
+                i18n::pick("这个文件里没有可用图标", "No icon in this file").to_string()
+            });
+        };
+        let bitmap = Bitmap::from_rgba(w, h, rgba)
+            .ok_or_else(|| i18n::pick("图标生成失败", "Could not create icon").to_string())?;
+        return save_bitmap(base, "custom-icons", source, bitmap, 256);
+    }
+    let Some((w, h, rgba)) = platform::icon_rgba(&source_text, 256, 0) else {
+        return Err(i18n::pick(
+            "这个图标文件不是图片或图标",
+            "This icon is not an image or icon",
+        )
+        .to_string());
+    };
+    let bitmap = Bitmap::from_rgba(w, h, rgba)
+        .ok_or_else(|| i18n::pick("图标生成失败", "Could not create icon").to_string())?;
+    save_bitmap(base, "custom-icons", source, bitmap, 256)
+}
+
+/// 用 Shell 自己的图标（快捷方式角标、文件夹、命名空间等）写进 `cached-icons/`。
+pub fn write_shell_icon(base: &Path, source: &Path) -> Result<String, String> {
+    let source_text = source.to_string_lossy();
+    let px = platform::icon_pixels(64.0);
+    let Some((w, h, rgba)) = platform::icon_rgba(&source_text, px, 0) else {
+        return Err(i18n::pick("这个文件里没有可用图标", "No icon in this file").to_string());
+    };
+    let bitmap = Bitmap::from_rgba(w, h, rgba)
+        .ok_or_else(|| i18n::pick("图标生成失败", "Could not create icon").to_string())?;
+    save_bitmap(base, "cached-icons", source, bitmap, px.max(64))
+}
+
+/// 文件内容自己的图标：图片显示图片本身，`.ico` 取第一个图标；其他文件返回 None，
+/// 调用方再退回 Shell 图标（与 mygo 的 `contentIcon` 同序）。
+pub fn content_icon(base: &Path, source: &Path) -> Option<String> {
+    let ext = source
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "ico" {
+        let (w, h, rgba) = platform::icon_rgba(&source.to_string_lossy(), 256, 0)?;
+        let bitmap = Bitmap::from_rgba(w, h, rgba)?;
+        return save_bitmap(base, "cached-icons", source, bitmap, 256).ok();
+    }
+    if !is_icon_image(source) || ext == "svg" || matches!(ext.as_str(), "gif" | "bmp") {
+        return None;
+    }
+    let bitmap = decode_image(source).ok()?;
+    save_bitmap(base, "cached-icons", source, bitmap, 256).ok()
+}
+
+/// 与 mygo 同形的自动图标缓存：内容图标优先，否则取 Shell 图标，写成 PNG 放进 `cached-icons/`。
+pub fn export_cached_icon(base: &Path, source: &Path) -> Result<String, String> {
+    if let Some(icon) = content_icon(base, source) {
+        return Ok(icon);
+    }
+    write_shell_icon(base, source)
+}
+
+/// 删除两个图标目录里没有被任何条目/偏好引用的文件。
+pub fn prune_icons(base: &Path, referenced: &HashSet<String>) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for folder in ["cached-icons", "custom-icons"] {
+        let dir = base.join(crate::store::DATA_DIR).join(folder);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !referenced.contains(&name) && fs::remove_file(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+    }
+    removed
 }
 
 /// 最小 PNG 编码器（8 位 RGBA，zlib 存储块），不引外部依赖。
@@ -385,7 +588,8 @@ fn load(path: &Path) -> Option<Bitmap> {
         return Some(bitmap);
     }
     // `.ico`、`.exe`、`.lnk`、文件夹都交给 shell；它按文件类型给出图标。
-    let (width, height, rgba) = platform::icon_rgba(&path.to_string_lossy(), ICON_PX, 0)?;
+    let (width, height, rgba) =
+        platform::icon_rgba(&path.to_string_lossy(), platform::icon_pixels(64.0), 0)?;
     Bitmap::from_rgba(width, height, rgba)
 }
 
@@ -495,6 +699,88 @@ mod tests {
         let bitmap = Bitmap::from_png(&bytes).expect("读者能解码");
         assert_eq!(bitmap.size(), (2, 2));
         assert!(import_custom_icon(&base, &base.join("missing.ico"), 0).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn icon_paths_are_classified_like_mygo() {
+        assert!(is_auto_icon(""));
+        assert!(is_auto_icon("./rust-launcher-data/cached-icons/a.png"));
+        assert!(is_custom_icon("./rust-launcher-data/custom-icons/b.png"));
+        assert!(!is_custom_icon(""));
+        assert!(allowed_icon(""));
+        assert!(allowed_icon("./rust-launcher-data/cached-icons/a.png"));
+        assert!(allowed_icon("./rust-launcher-data/custom-icons/b.png"));
+        assert!(!allowed_icon("C:\\Users\\me\\my-icon.png"));
+    }
+
+    #[test]
+    fn prune_removes_unreferenced_icons_in_both_folders() {
+        let base = std::env::temp_dir().join(format!(
+            "rust-launcher-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let cached = base.join(crate::store::DATA_DIR).join("cached-icons");
+        let custom = base.join(crate::store::DATA_DIR).join("custom-icons");
+        fs::create_dir_all(&cached).expect("建缓存目录");
+        fs::create_dir_all(&custom).expect("建自定义目录");
+        fs::write(cached.join("keep.png"), b"x").expect("写");
+        fs::write(cached.join("drop.png"), b"x").expect("写");
+        fs::write(custom.join("keep-custom.png"), b"x").expect("写");
+        fs::write(custom.join("drop-custom.png"), b"x").expect("写");
+        let mut referenced = HashSet::new();
+        referenced.insert(String::from("keep.png"));
+        referenced.insert(String::from("keep-custom.png"));
+        let removed = prune_icons(&base, &referenced);
+        assert_eq!(removed.len(), 2);
+        assert!(cached.join("keep.png").exists());
+        assert!(!cached.join("drop.png").exists());
+        assert!(custom.join("keep-custom.png").exists());
+        assert!(!custom.join("drop-custom.png").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn content_icon_is_cached_and_shrunk_to_256() {
+        let base = std::env::temp_dir().join(format!(
+            "rust-launcher-content-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&base).expect("建临时目录");
+        let source = base.join("wide.png");
+        let rgba = vec![200u8; 300 * 150 * 4];
+        fs::write(&source, encode_png_rgba(300, 150, &rgba)).expect("写源图");
+        let stored = export_cached_icon(&base, &source).expect("写入缓存图标");
+        assert!(stored.contains("cached-icons/"), "{stored}");
+        let bytes = fs::read(base.join(stored.trim_start_matches("./"))).expect("读缓存");
+        let bitmap = Bitmap::from_png(&bytes).expect("解码");
+        assert_eq!(bitmap.size(), (256, 128));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_namespace_icon_can_be_generated() {
+        let base = std::env::temp_dir().join(format!(
+            "rust-launcher-ns-icon-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&base).expect("建临时目录");
+        let stored = write_shell_icon(&base, Path::new("::{645FF040-5081-101B-9F08-00AA002F954E}"))
+            .expect("回收站图标能生成");
+        assert!(stored.contains("cached-icons/"), "{stored}");
+        let bytes = fs::read(base.join(stored.trim_start_matches("./"))).expect("读缓存");
+        let bitmap = Bitmap::from_png(&bytes).expect("解码");
+        assert!(bitmap.size().0 > 0 && bitmap.size().1 > 0);
         let _ = fs::remove_dir_all(&base);
     }
 }

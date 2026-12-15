@@ -10,13 +10,13 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, HWND, LPARAM, POINT,
+    CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, HWND, LPARAM, POINT, RECT,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC,
+    DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC,
+    HMONITOR, MONITORINFO, ReleaseDC,
 };
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
@@ -36,7 +36,9 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
     CMF_NORMAL, CMINVOKECOMMANDINFO, ExtractIconExW, ILFree, PickIconDlg, SEE_MASK_INVOKEIDLIST,
@@ -72,25 +74,58 @@ pub fn init_worker_thread() {
 
 /// 抽出 `path` 里第 `index` 个图标，返回 `(宽, 高, RGBA)`。
 ///
-/// `px` 是想要的大图尺寸：`SHDefExtractIconW` 的低字是它，高字给 16 像素的小图（丢掉）。
-/// 它抽不出来时退回 `ExtractIconExW` 给系统自己的尺寸——`.ico` 里没有 `px` 这个规格时就是这样。
+/// 程序/库与 `.ico` 按资源序号直接拆（想抽多大就抽多大）；快捷方式、文件夹、Shell 命名空间和
+/// 普通文件交给 Shell 画它自己的图标（带快捷方式角标、命名空间图标等）。调用时自己初始化 COM，
+/// 后台线程和界面线程都能用。
 pub fn icon_rgba(path: &str, px: u32, index: i32) -> Option<(u32, u32, Vec<u8>)> {
-    let file = wide(path);
-    let mut large: HICON = null_mut();
-    let mut small: HICON = null_mut();
-    let size = px | (16 << 16);
-    let hr = unsafe { SHDefExtractIconW(file.as_ptr(), index, 0, &mut large, &mut small, size) };
-    destroy(small);
-    if hr < 0 || large.is_null() {
-        let count = unsafe { ExtractIconExW(file.as_ptr(), index, &mut large, &mut small, 1) };
+    let _com = co_init();
+    let trimmed = path.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let namespace = trimmed.starts_with("::") || lower.starts_with("shell:");
+    let ext = Path::new(trimmed)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let resource = matches!(
+        ext.as_str(),
+        "ico" | "exe" | "dll" | "ocx" | "cpl" | "scr" | "icl" | "mun"
+    ) || index != 0;
+    let file = wide(trimmed);
+    if !namespace && resource {
+        let mut large: HICON = null_mut();
+        let mut small: HICON = null_mut();
+        let size = px | (16 << 16);
+        let hr =
+            unsafe { SHDefExtractIconW(file.as_ptr(), index, 0, &mut large, &mut small, size) };
         destroy(small);
-        if count == 0 || large.is_null() {
-            return shell_icon_rgba(&file);
+        if hr < 0 || large.is_null() {
+            let count = unsafe { ExtractIconExW(file.as_ptr(), index, &mut large, &mut small, 1) };
+            destroy(small);
+            if count != 0 && !large.is_null() {
+                let pixels = hicon_rgba(large);
+                destroy(large);
+                if pixels.is_some() {
+                    return pixels;
+                }
+            }
+        } else {
+            let pixels = hicon_rgba(large);
+            destroy(large);
+            if pixels.is_some() {
+                return pixels;
+            }
         }
     }
-    let pixels = hicon_rgba(large);
-    destroy(large);
-    pixels
+    shell_icon_rgba(&file)
+}
+
+/// 当前所有显示器里最高的缩放倍数对应的图标像素：64 逻辑像素在高 DPI 下也够清晰。
+pub fn icon_pixels(dip: f32) -> u32 {
+    let mut scale = 1.0f32;
+    for screen in monitor_screens() {
+        scale = scale.max(screen.scale);
+    }
+    ((dip * scale).ceil() as u32).clamp(32, 512)
 }
 
 /// 系统命名空间（回收站、此电脑、`shell:` 别名）和 .url 没有文件资源可拆，
@@ -904,13 +939,63 @@ impl Drop for PersistFile {
     }
 }
 
-/// 把 RGBA 位图做成 HICON 换到窗口上（设置里改程序图标后立即生效）。
-pub fn set_window_icon(hwnd: isize, width: u32, height: u32, rgba: &[u8]) {
-    if hwnd == 0 || width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
-        return;
+/// 把非预乘 RGBA 按面积平均缩到 `dw`×`dh`（带 alpha 加权，边缘不发黑）。
+fn resize_rgba(sw: u32, sh: u32, rgba: &[u8], dw: u32, dh: u32) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgba.len() < (sw * sh * 4) as usize {
+        return Vec::new();
     }
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    let sx = sw as f32 / dw as f32;
+    let sy = sh as f32 / dh as f32;
+    for y in 0..dh {
+        let y0 = y as f32 * sy;
+        let y1 = ((y + 1) as f32 * sy).min(sh as f32);
+        let iy0 = y0.floor() as u32;
+        let iy1 = y1.ceil().min(sh as f32) as u32;
+        for x in 0..dw {
+            let x0 = x as f32 * sx;
+            let x1 = ((x + 1) as f32 * sx).min(sw as f32);
+            let ix0 = x0.floor() as u32;
+            let ix1 = x1.ceil().min(sw as f32) as u32;
+            let (mut ar, mut ag, mut ab, mut aa, mut weight) = (0.0f32, 0.0, 0.0, 0.0, 0.0);
+            for py in iy0..iy1 {
+                let wy = ((py + 1) as f32).min(y1) - (py as f32).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for px in ix0..ix1 {
+                    let wx = ((px + 1) as f32).min(x1) - (px as f32).max(x0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let at = ((py * sw + px) * 4) as usize;
+                    let a = u32::from(rgba[at + 3]);
+                    if a == 0 {
+                        continue;
+                    }
+                    let af = a as f32;
+                    ar += rgba[at] as f32 * af * w;
+                    ag += rgba[at + 1] as f32 * af * w;
+                    ab += rgba[at + 2] as f32 * af * w;
+                    aa += af * w;
+                    weight += w;
+                }
+            }
+            let at = ((y * dw + x) * 4) as usize;
+            if aa > 0.0 && weight > 0.0 {
+                out[at] = (ar / aa).clamp(0.0, 255.0).round() as u8;
+                out[at + 1] = (ag / aa).clamp(0.0, 255.0).round() as u8;
+                out[at + 2] = (ab / aa).clamp(0.0, 255.0).round() as u8;
+                out[at + 3] = (aa / weight).clamp(0.0, 255.0).round() as u8;
+            }
+        }
+    }
+    out
+}
+
+fn make_hicon(width: u32, height: u32, rgba: &[u8]) -> HICON {
     unsafe {
-        let hwnd = hwnd as HWND;
         let dc = GetDC(null_mut());
         let _dc = OwnedDc(dc);
         let header = dib_header(width as i32, height as i32, 32);
@@ -920,7 +1005,7 @@ pub fn set_window_icon(hwnd: isize, width: u32, height: u32, rgba: &[u8]) {
             if !color.is_null() {
                 DeleteObject(color);
             }
-            return;
+            return null_mut();
         }
         let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), rgba.len());
         for (src, out) in rgba
@@ -948,11 +1033,45 @@ pub fn set_window_icon(hwnd: isize, width: u32, height: u32, rgba: &[u8]) {
         if !mask.is_null() {
             DeleteObject(mask);
         }
-        if icon.is_null() {
-            return;
+        icon
+    }
+}
+
+/// 把 RGBA 位图做成 HICON 换到窗口上（设置里改程序图标后立即生效）。
+/// 按窗口 DPI 生成小图标（16 DIP）和大图标（32 DIP），避免 Windows 自己缩放 64px 图标产生锯齿。
+pub fn set_window_icon(hwnd: isize, width: u32, height: u32, rgba: &[u8]) {
+    if hwnd == 0 || width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+        return;
+    }
+    unsafe {
+        let hwnd = hwnd as HWND;
+        let dpi = GetDpiForWindow(hwnd);
+        let dpi = if dpi == 0 {
+            GetDpiForSystem().max(96)
+        } else {
+            dpi
+        };
+        let scale = dpi as f32 / 96.0;
+        let sizes = [
+            (((16.0 * scale).round() as u32).max(16), ICON_SMALL),
+            (((32.0 * scale).round() as u32).max(32), ICON_BIG),
+        ];
+        for (px, slot) in sizes {
+            let resized;
+            let data = if width == px && height == px {
+                rgba
+            } else {
+                resized = resize_rgba(width, height, rgba, px, px);
+                &resized
+            };
+            if data.len() != (px * px * 4) as usize {
+                continue;
+            }
+            let icon = make_hicon(px, px, data);
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, slot as usize, icon as isize);
+            }
         }
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
     }
 }
 
@@ -1039,53 +1158,190 @@ impl Drop for RegKey {
     }
 }
 
+/// 一个显示器：物理位置、工作区、缩放，以及与 CPUI 相同的逻辑布局坐标。
+#[derive(Clone, Copy)]
+struct ScreenInfo {
+    phys: (f32, f32, f32, f32),
+    work: RECT,
+    scale: f32,
+    primary: bool,
+    logical: (f32, f32, f32, f32),
+}
+
+#[derive(Clone, Copy)]
+struct LogicalRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl ScreenInfo {
+    fn logical_point(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        (
+            self.logical.0 + (x - self.phys.0) / self.scale,
+            self.logical.1 + (y - self.phys.1) / self.scale,
+        )
+    }
+
+    fn logical_area(&self, area: RECT) -> LogicalRect {
+        let (x, y) = self.logical_point((area.left as f32, area.top as f32));
+        LogicalRect {
+            x,
+            y,
+            w: (area.right - area.left) as f32 / self.scale,
+            h: (area.bottom - area.top) as f32 / self.scale,
+        }
+    }
+}
+
+unsafe extern "system" fn enum_monitor(
+    monitor: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let list = unsafe { &mut *(data as *mut Vec<ScreenInfo>) };
+    let mut info = unsafe { std::mem::zeroed::<MONITORINFO>() };
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return 1;
+    }
+    let mut dpi_x: u32 = 0;
+    let mut dpi_y: u32 = 0;
+    let dpi = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        >= 0
+        && dpi_x > 0
+    {
+        dpi_x
+    } else {
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi == 0 { 96 } else { dpi }
+    };
+    let scale = dpi as f32 / 96.0;
+    let r = info.rcMonitor;
+    list.push(ScreenInfo {
+        phys: (
+            r.left as f32,
+            r.top as f32,
+            (r.right - r.left) as f32,
+            (r.bottom - r.top) as f32,
+        ),
+        work: info.rcWork,
+        scale,
+        primary: info.dwFlags & 1 != 0,
+        logical: (0.0, 0.0, 0.0, 0.0),
+    });
+    1
+}
+
+/// 按 CPUI 的方式把多个显示器排进同一套逻辑坐标：从主屏出发，相邻屏幕按接触边的偏移接上，
+/// 而不是简单地拿绝对物理坐标除以各自缩放（主屏与副屏缩放不同时后者会错位）。
+fn monitor_screens() -> Vec<ScreenInfo> {
+    let mut screens: Vec<ScreenInfo> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_monitor),
+            (&mut screens as *mut Vec<ScreenInfo>) as LPARAM,
+        );
+    }
+    for screen in &mut screens {
+        let (x, y, w, h) = screen.phys;
+        screen.logical = (
+            x / screen.scale,
+            y / screen.scale,
+            w / screen.scale,
+            h / screen.scale,
+        );
+    }
+    if screens.is_empty() {
+        return screens;
+    }
+    let root = screens
+        .iter()
+        .position(|screen| screen.primary)
+        .unwrap_or(0);
+    let mut placed = vec![false; screens.len()];
+    placed[root] = true;
+    let mut next = vec![root];
+    while let Some(parent) = next.pop() {
+        for child in 0..screens.len() {
+            if placed[child] {
+                continue;
+            }
+            if let Some((x, y)) = beside_screen(&screens[parent], &screens[child]) {
+                screens[child].logical.0 = x;
+                screens[child].logical.1 = y;
+                placed[child] = true;
+                next.push(child);
+            }
+        }
+    }
+    screens
+}
+
+fn beside_screen(parent: &ScreenInfo, child: &ScreenInfo) -> Option<(f32, f32)> {
+    let (p, c, l) = (parent.phys, child.phys, parent.logical);
+    let (w, h) = (c.2 / child.scale, c.3 / child.scale);
+    let (x, y) = parent.logical_point((c.0, c.1));
+    if c.1 < p.1 + p.3 && p.1 < c.1 + c.3 {
+        if c.0 == p.0 + p.2 {
+            return Some((l.0 + l.2, y));
+        }
+        if c.0 + c.2 == p.0 {
+            return Some((l.0 - w, y));
+        }
+    }
+    if c.0 < p.0 + p.2 && p.0 < c.0 + c.2 {
+        if c.1 == p.1 + p.3 {
+            return Some((x, l.1 + l.3));
+        }
+        if c.1 + c.3 == p.1 {
+            return Some((x, l.1 - h));
+        }
+    }
+    None
+}
+
+fn nearest_screen(screens: &[ScreenInfo], x: f32, y: f32) -> Option<&ScreenInfo> {
+    let distance = |screen: &ScreenInfo| {
+        let (sx, sy, sw, sh) = screen.phys;
+        let dx = (sx - x).max(x - (sx + sw)).max(0.0);
+        let dy = (sy - y).max(y - (sy + sh)).max(0.0);
+        dx * dx + dy * dy
+    };
+    screens
+        .iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+}
+
 /// 按窗口位置偏好算初始坐标（逻辑像素）：指针处或指针所在屏幕中央，并夹在工作区内。
 pub fn place_window(width: f32, height: f32, at_cursor: bool) -> Option<(f32, f32)> {
-    unsafe {
-        let mut cursor = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut cursor) == 0 {
-            return None;
-        }
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        if monitor.is_null() {
-            return None;
-        }
-        let mut info = std::mem::zeroed::<MONITORINFO>();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return None;
-        }
-        let mut dpi_x: u32 = 0;
-        let mut dpi_y: u32 = 0;
-        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) >= 0
-            && dpi_x > 0
-        {
-            dpi_x
-        } else {
-            let dpi = GetDpiForSystem();
-            if dpi == 0 { 96 } else { dpi }
-        };
-        let scale = dpi as f32 / 96.0;
-        let work = info.rcWork;
-        let (work_x, work_y) = (work.left as f32 / scale, work.top as f32 / scale);
-        let (work_w, work_h) = (
-            (work.right - work.left) as f32 / scale,
-            (work.bottom - work.top) as f32 / scale,
-        );
-        let (cursor_x, cursor_y) = (cursor.x as f32 / scale, cursor.y as f32 / scale);
-        let (x, y) = if at_cursor {
-            (cursor_x - width / 2.0, cursor_y - height / 2.0)
-        } else {
-            (
-                work_x + (work_w - width) / 2.0,
-                work_y + (work_h - height) / 2.0,
-            )
-        };
-        Some((
-            clamp_axis(x, width, work_x, work_w),
-            clamp_axis(y, height, work_y, work_h),
-        ))
+    let screens = monitor_screens();
+    if screens.is_empty() {
+        return None;
     }
+    let mut cursor = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        return None;
+    }
+    let screen = nearest_screen(&screens, cursor.x as f32, cursor.y as f32)?;
+    let (cursor_x, cursor_y) = screen.logical_point((cursor.x as f32, cursor.y as f32));
+    let work = screen.logical_area(screen.work);
+    let (x, y) = if at_cursor {
+        (cursor_x - width / 2.0, cursor_y - height / 2.0)
+    } else {
+        (
+            work.x + (work.w - width) / 2.0,
+            work.y + (work.h - height) / 2.0,
+        )
+    };
+    Some((
+        clamp_axis(x, width, work.x, work.w),
+        clamp_axis(y, height, work.y, work.h),
+    ))
 }
 
 fn clamp_axis(pos: f32, size: f32, start: f32, span: f32) -> f32 {

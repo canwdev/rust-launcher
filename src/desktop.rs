@@ -259,64 +259,14 @@ pub fn resolve_pref_path(base: &Path, stored: &str) -> PathBuf {
     }
 }
 
-/// 内置应用图标：圆角方块里四格，和启动器的网格对应。
+/// 内置应用图标：由 resources/icon.svg 经 docs/generate-icon.ps1 生成的静态 PNG。
 pub fn app_icon() -> Bitmap {
-    draw_icon(64)
-}
-
-fn draw_icon(size: u32) -> Bitmap {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let s = size as f32;
-    let radius = s * 0.22;
-    let dot = s * 0.24;
-    let gap = s * 0.06;
-    let origin = (s - (dot * 2.0 + gap)) / 2.0;
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let corner = |dx: f32, dy: f32| (dx * dx + dy * dy).sqrt();
-            let inside = if px < radius + 1.0 && py < radius + 1.0 {
-                corner(radius + 1.0 - px, radius + 1.0 - py) <= radius
-            } else if px > s - radius - 1.0 && py < radius + 1.0 {
-                corner(px - (s - radius - 1.0), radius + 1.0 - py) <= radius
-            } else if px < radius + 1.0 && py > s - radius - 1.0 {
-                corner(radius + 1.0 - px, py - (s - radius - 1.0)) <= radius
-            } else if px > s - radius - 1.0 && py > s - radius - 1.0 {
-                corner(px - (s - radius - 1.0), py - (s - radius - 1.0)) <= radius
-            } else {
-                true
-            };
-            let at = ((y * size + x) * 4) as usize;
-            if !inside {
-                continue;
-            }
-            let cell = |v: f32| v >= origin && v <= origin + dot * 2.0 + gap;
-            let grid = cell(px) && cell(py);
-            let in_dot = |v: f32, start: f32| {
-                let local = v - start;
-                local >= 0.0 && local <= dot
-            };
-            let start = |v: f32| {
-                if v < origin + dot + gap / 2.0 {
-                    origin
-                } else {
-                    origin + dot + gap
-                }
-            };
-            let white = grid && in_dot(px, start(px)) && in_dot(py, start(py));
-            let (r, g, b) = if white {
-                (255, 255, 255)
-            } else {
-                (37, 99, 235)
-            };
-            rgba[at] = r;
-            rgba[at + 1] = g;
-            rgba[at + 2] = b;
-            rgba[at + 3] = 255;
-        }
-    }
-    Bitmap::from_rgba(size, size, rgba).expect("内置图标尺寸正确")
+    static ICON: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        static BYTES: &[u8] = include_bytes!("../resources/icon.png");
+        Bitmap::from_png(BYTES).expect("内置图标是有效的 PNG")
+    })
+    .clone()
 }
 
 /// 创建全局快捷键对象；具体注册由设置决定（默认不设置）。
@@ -331,7 +281,7 @@ mod tests {
 
     #[test]
     fn app_icon_is_a_square_bitmap() {
-        assert_eq!(app_icon().size(), (64, 64));
+        assert_eq!(app_icon().size(), (512, 512));
     }
 
     #[test]

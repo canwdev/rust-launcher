@@ -135,7 +135,7 @@ pub struct Prefs {
     pub layout: LayoutPref,
     /// 界面语言；默认跟随系统。
     pub language: LanguagePref,
-    /// 强调色：空或预设 id（`bang-1`…`bang-5`），或自定义的 `#rrggbb`。
+    /// 强调色：空（默认橙色）、Rust 调色盘预设 id，或自定义 `#rrggbb`。
     pub accent: String,
     /// 滚轮切换页面（开启后 Shift+滚轮滚动，关闭时相反）。
     pub wheel_pages: bool,
@@ -299,55 +299,62 @@ impl Prefs {
     }
 }
 
-/// 一组强调色预设：取自 mygo 的五个预设（Oklch 值，亮/暗各一份）。
+/// 一组强调色预设：Rust 品牌调色盘（画面里 75% 的颜色）。
 pub struct AccentPreset {
     pub id: &'static str,
     pub label: &'static str,
-    pub light: (f32, f32, f32),
-    pub dark: (f32, f32, f32),
+    pub color: u32,
 }
 
 pub const ACCENT_PRESETS: [AccentPreset; 5] = [
     AccentPreset {
-        id: "bang-1",
-        label: "Tomori",
-        light: (0.66, 0.084, 231.0),
-        dark: (0.76, 0.084, 231.0),
+        id: "rust-dark-blue",
+        label: "Rust Dark Blue",
+        color: 0x565c7c,
     },
     AccentPreset {
-        id: "bang-2",
-        label: "Anon",
-        light: (0.69, 0.145, 12.0),
-        dark: (0.76, 0.145, 12.0),
+        id: "rust-orange",
+        label: "Rust Orange",
+        color: 0xde7450,
     },
     AccentPreset {
-        id: "bang-3",
-        label: "Rāna",
-        light: (0.65, 0.169, 144.0),
-        dark: (0.81, 0.169, 144.0),
+        id: "rust-blue",
+        label: "Rust Blue",
+        color: 0x5e889f,
     },
     AccentPreset {
-        id: "bang-4",
-        label: "Soyo",
-        light: (0.67, 0.111, 88.0),
-        dark: (0.91, 0.111, 88.0),
+        id: "rust-silver",
+        label: "Rust Silver",
+        color: 0x8d969b,
     },
     AccentPreset {
-        id: "bang-5",
-        label: "Taki",
-        light: (0.59, 0.078, 284.0),
-        dark: (0.59, 0.078, 284.0),
+        id: "rust-green",
+        label: "Rust Green",
+        color: 0x899a7a,
     },
 ];
 
-pub const DEFAULT_ACCENT: &str = "bang-1";
+pub const DEFAULT_ACCENT: &str = "rust-orange";
 
-/// 预设 id 对应的颜色。
-pub fn preset_color(id: &str, dark: bool) -> Option<Color> {
-    ACCENT_PRESETS.iter().find(|p| p.id == id).map(|p| {
-        let (l, c, h) = if dark { p.dark } else { p.light };
-        oklch(l, c, h)
-    })
+/// 旧版预设 id 按原来的位置映射到新调色盘。
+pub fn canonical_accent(id: &str) -> &str {
+    match id {
+        "bang-1" => "rust-dark-blue",
+        "bang-2" => "rust-orange",
+        "bang-3" => "rust-blue",
+        "bang-4" => "rust-silver",
+        "bang-5" => "rust-green",
+        other => other,
+    }
+}
+
+/// 预设 id 对应的颜色；新旧调色盘在两种外观下使用同一组颜色。
+pub fn preset_color(id: &str, _dark: bool) -> Option<Color> {
+    let id = canonical_accent(id);
+    ACCENT_PRESETS
+        .iter()
+        .find(|p| p.id == id)
+        .map(|p| Color::hex(p.color))
 }
 
 /// 强调色的实际颜色：预设、自定义 `#rrggbb`，否则默认预设。
@@ -363,7 +370,7 @@ pub fn accent_color(pref: &str, dark: bool) -> Color {
     if let Some(color) = parse_accent_hex(pref) {
         return color;
     }
-    preset_color(DEFAULT_ACCENT, dark).unwrap_or(Color::hex(0x2563eb))
+    preset_color(DEFAULT_ACCENT, dark).unwrap_or(Color::hex(0xde7450))
 }
 
 /// 强调色是否合法：空、预设 id 或 `#rrggbb`。
@@ -371,7 +378,8 @@ pub fn valid_accent(pref: &str) -> bool {
     if pref.is_empty() {
         return true;
     }
-    if ACCENT_PRESETS.iter().any(|p| p.id == pref) {
+    let canonical = canonical_accent(pref);
+    if ACCENT_PRESETS.iter().any(|p| p.id == canonical) {
         return true;
     }
     parse_accent_hex(pref).is_some()
@@ -407,33 +415,6 @@ fn luminance(color: Color) -> f32 {
         }
     };
     0.2126 * lin(color.r) + 0.7152 * lin(color.g) + 0.0722 * lin(color.b)
-}
-
-/// Oklch → sRGB 的 Color。
-fn oklch(l: f32, c: f32, h: f32) -> Color {
-    let rad = h.to_radians();
-    let (a, b) = (c * rad.cos(), c * rad.sin());
-    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
-    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
-    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
-    let (l3, m3, s3) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
-    let r = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3;
-    let g = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_38 * s3;
-    let bl = -0.004_196_086 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
-    let encode = |v: f32| {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.0031308 {
-            12.92 * v
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        }
-    };
-    Color {
-        r: encode(r),
-        g: encode(g),
-        b: encode(bl),
-        a: 1.0,
-    }
 }
 
 #[cfg(test)]
@@ -546,10 +527,11 @@ mod tests {
     #[test]
     fn accent_presets_and_hex_colors_parse() {
         assert!(valid_accent(""));
-        assert!(valid_accent("bang-2"));
+        assert!(valid_accent("rust-orange"));
+        assert!(valid_accent("bang-2"), "旧预设 id 仍可使用");
         assert!(valid_accent("#a1b2c3"));
         assert!(!valid_accent("#a1b2c"));
-        assert!(preset_color("bang-1", false).is_some());
+        assert!(preset_color("rust-orange", false).is_some());
         let custom = accent_color("#112233", false);
         assert_eq!(accent_hex(custom), "#112233");
         assert_eq!(accent_hex(accent_color("#112233", true)), "#112233");
